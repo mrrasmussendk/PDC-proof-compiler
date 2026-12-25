@@ -44,27 +44,32 @@ def main(argv: list[str] | None = None) -> int:
         p = commands.add_parser(name, help=text)
         p.add_argument("source", type=Path, help="file or import root")
         p.add_argument("--strict", action="store_true", help="fail if any function is not verified")
-        p.add_argument("--timeout", type=_positive, default=10, help="solver seconds per obligation (default 10)")
         if name == "build":
             p.add_argument("-o", "--output", type=Path, required=True)
     p = commands.add_parser("audit", help="check an artifact against its manifest")
     p.add_argument("artifact", type=Path)
+    p.add_argument("--replay", action="store_true", help="solve every shipped proof obligation again")
+    for p in commands.choices.values():
+        p.add_argument("--cross-check", action="store_true", help="every obligation must also hold in cvc5")
+        p.add_argument("--timeout", type=_positive, default=10, help="solver seconds per obligation (default 10)")
     args = parser.parse_args(argv)
+    timeout_ms = int(args.timeout * 1000)
 
     try:
         if args.command == "audit":
-            checksum, problems = audit(args.artifact)
+            checksum, problems = audit(args.artifact, args.replay or args.cross_check, args.cross_check, timeout_ms)
             for problem in problems:
                 print(problem)
             print("FAILED" if problems else f"OK  manifest sha256:{checksum}")
             return 1 if problems else 0
-        result = compile_tree(args.source, strict=args.strict, timeout_ms=int(args.timeout * 1000))
+        result = compile_tree(args.source, strict=args.strict, timeout_ms=timeout_ms,
+                              cross_check=args.cross_check)
         _show(result)
         if not result.ok:
             print("GATE FAILED" + (", nothing written" if args.command == "build" else ""))
             return 1
         if args.command == "build":
-            checksum = publish(result, args.source, args.output, args.strict)
+            checksum = publish(result, args.source, args.output, args.strict, args.cross_check)
             print(f"wrote {args.output}  manifest sha256:{checksum}")
         print("GATE PASSED")
         return 0

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import asdict, dataclass, field
+from importlib.metadata import version
 from pathlib import Path
 
 import z3
@@ -20,9 +21,12 @@ from .diagnostics import Diagnostic
 from .emit import emit
 from .module import Module, parse
 from .prover import prove_module
+from .replay import proof_file, replay, solvers
 from .security import Suppression, scan
+from .translation import validate
 
 MANIFEST = "pdc-manifest.json"
+PROOFS = "pdc-proof"
 _OPAQUE = {".pyc", ".pyo", ".so", ".pyd", ".dll", ".dylib"}
 
 # Runs inside a child process against the *compiled* files.
@@ -57,6 +61,7 @@ class Result:
     cases: int = 0
     outputs: dict[str, bytes] = field(default_factory=dict)
     sources: dict[str, bytes] = field(default_factory=dict)
+    proofs: dict[str, tuple[bytes, int]] = field(default_factory=dict)  # path -> SMT-LIB, obligations
 
     @property
     def ok(self) -> bool:
@@ -111,8 +116,16 @@ def run_cases(root: Path, rel: str, module: Module, shown: str, timeout_s: int) 
     return len(spec) - len(failures), [Diagnostic(shown, line, "case", text) for line, text in failures]
 
 
+def require_solvers(cross_check: bool) -> None:
+    try:
+        solvers(cross_check)
+    except ImportError as e:
+        raise UsageError("--cross-check needs cvc5: pip install cvc5") from e
+
+
 def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000,
-                 case_timeout_s: int = 60) -> Result:
+                 case_timeout_s: int = 60, cross_check: bool = False) -> Result:
+    require_solvers(cross_check)
     root, files = collect(target)
     result = Result()
     modules: dict[str, Module] = {}
@@ -139,12 +152,23 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
                                    for f in report.failures]
             if not report.failures:
                 result.verified.setdefault(rel, {})[report.name] = report.proved
+                fn = module.functions[report.name]
+                proof = proof_file(rel, fn, report)
+                result.proofs[f"{PROOFS}/{rel}/{report.name}.smt2"] = proof, report.proved
+                if cross_check:
+                    result.diagnostics += [
+                        Diagnostic(shown, report.line, "cross-check", f"{report.name}: {p}")
+                        for p in replay(proof, report.proved, True, timeout_ms)]
         if module.unverified:
             result.unverified[rel] = module.unverified
             if strict:
                 result.diagnostics += [Diagnostic(shown, 1, "strict", f"function '{n}' is not verified")
                                        for n in module.unverified]
-        result.outputs[rel] = emit(module, data) if not module.errors else b""
+        result.outputs[rel] = b""
+        if not module.errors:
+            output = result.outputs[rel] = emit(module, data)
+            if (problem := validate(module, data, output)) is not None:
+                result.diagnostics.append(Diagnostic(shown, 1, "translation", problem))
 
     # Code runs only after everything has been proved and scanned.
     if result.ok:
@@ -164,7 +188,7 @@ def write(outputs: dict[str, bytes], out: Path) -> None:
         path.write_bytes(data)
 
 
-def manifest(result: Result, root: Path, strict: bool) -> bytes:
+def manifest(result: Result, root: Path, strict: bool, cross_check: bool = False) -> bytes:
     """Deliberately has no timestamps or absolute paths: same input, same bytes."""
     prefix = root.as_posix() + "/"
     data = {
@@ -172,6 +196,7 @@ def manifest(result: Result, root: Path, strict: bool) -> bytes:
         "python": platform.python_version(),
         "z3": z3.get_version_string(),
         "strict": strict,
+        "cross_checked_with": f"cvc5 {version('cvc5')}" if cross_check else None,
         "cases_passed": result.cases,
         "files": {rel: {
             "source_sha256": digest(result.sources[rel]),
@@ -179,33 +204,40 @@ def manifest(result: Result, root: Path, strict: bool) -> bytes:
             "verified": result.verified.get(rel, {}),
             "unverified": result.unverified.get(rel, []),
         } for rel, data in sorted(result.outputs.items())},
+        "proofs": {rel: {"sha256": digest(data), "obligations": n}
+                   for rel, (data, n) in sorted(result.proofs.items())},
         "suppressions": [{**asdict(s), "path": s.path.removeprefix(prefix)} for s in result.suppressions],
     }
     return (json.dumps(data, indent=2, sort_keys=True) + "\n").encode()
 
 
-def publish(result: Result, target: Path, out: Path, strict: bool) -> str:
+def publish(result: Result, target: Path, out: Path, strict: bool, cross_check: bool = False) -> str:
     """Write the artifact and return the SHA-256 of its manifest."""
     root = target if target.is_dir() else target.parent
     source, dest = target.resolve(), out.resolve()
     if dest == source or source in dest.parents or dest in source.parents:
         raise UsageError("output and source directories must not contain each other")
-    if MANIFEST in result.outputs:
-        raise UsageError(f"the source tree already contains {MANIFEST}")
+    if any(rel.split("/")[0] in (MANIFEST, PROOFS) for rel in result.outputs):
+        raise UsageError(f"the source tree already contains {MANIFEST} or {PROOFS}")
     if out.exists():
         if not out.is_dir() or (any(out.iterdir()) and not (out / MANIFEST).is_file()):
             raise UsageError(f"{out} exists and is not a previous PDC build; refusing to replace it")
         shutil.rmtree(out)
-    data = manifest(result, root, strict)
-    write({**result.outputs, MANIFEST: data}, out)
+    data = manifest(result, root, strict, cross_check)
+    write({**result.outputs, **{rel: proof for rel, (proof, _) in result.proofs.items()}, MANIFEST: data}, out)
     return digest(data)
 
 
-def audit(out: Path) -> tuple[str, list[str]]:
-    """Check that an artifact is exactly what its manifest describes."""
+def audit(out: Path, replay_proofs: bool = False, cross_check: bool = False,
+          timeout_ms: int = 10_000) -> tuple[str, list[str]]:
+    """Check that an artifact is exactly what its manifest describes, and optionally re-prove it."""
+    require_solvers(cross_check)
     try:
         raw = (out / MANIFEST).read_bytes()
-        expected = {rel: str(info["output_sha256"]) for rel, info in json.loads(raw)["files"].items()}
+        described = json.loads(raw)
+        proofs = {rel: int(info["obligations"]) for rel, info in described["proofs"].items()}
+        expected = {rel: str(info["output_sha256"]) for rel, info in described["files"].items()}
+        expected |= {rel: str(info["sha256"]) for rel, info in described["proofs"].items()}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         raise UsageError(f"cannot read {out / MANIFEST}: {e}") from e
     actual = {p.relative_to(out).as_posix(): p for p in out.rglob("*") if p.is_symlink() or not p.is_dir()}
@@ -214,4 +246,7 @@ def audit(out: Path) -> tuple[str, list[str]]:
     problems += [f"unexpected: {rel}" for rel in sorted(actual.keys() - expected.keys())]
     problems += [f"modified: {rel}" for rel in sorted(expected.keys() & actual.keys())
                  if actual[rel].is_symlink() or digest(actual[rel].read_bytes()) != expected[rel]]
+    if replay_proofs and not problems:
+        for rel, count in sorted(proofs.items()):
+            problems += [f"{rel}: {p}" for p in replay(actual[rel].read_bytes(), count, cross_check, timeout_ms)]
     return digest(raw), problems

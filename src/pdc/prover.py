@@ -40,6 +40,7 @@ class Report:
     line: int
     proved: int = 0
     failures: list[Failure] = field(default_factory=list)
+    queries: list[tuple[str, str]] = field(default_factory=list)  # (title, SMT-LIB) of what was proved
 
 
 @dataclass
@@ -78,6 +79,7 @@ class Prover:
         self.assuming = 0  # >0 while evaluating something already known to hold
         self.in_contract = 0
         self.line = fn.node.lineno
+        self.names = 0
 
     # -- obligations ---------------------------------------------------------
 
@@ -94,6 +96,10 @@ class Prover:
             answer = solver.check()
             if answer == z3.unsat:
                 self.report.proved += 1
+                # Exported from an unused solver: checking rewrites z3's state into a private dialect.
+                original = z3.Solver()
+                original.add(*st.facts, z3.Not(goal))
+                self.report.queries.append((f"line {self.line} [{rule}] not: {message}", original.sexpr()))
             elif answer == z3.sat:
                 self.fail(rule, message + self.counterexample(solver.model(), st))
             else:
@@ -117,10 +123,16 @@ class Prover:
 
     # -- values --------------------------------------------------------------
 
+    def unused(self, name: str) -> str:
+        # Numbered per function rather than by z3, so that proof files are reproducible.
+        # Not "a!1": z3 prints its own abbreviations that way, and they would capture ours.
+        self.names += 1
+        return f"{name}.{self.names}"
+
     def fresh(self, st: State, name: str, type_: str) -> Value:
         if type_ == "bool":
-            return z3.FreshConst(z3.BoolSort(), name)
-        v, constraint = V.fresh(name, *INT_TYPES[type_])
+            return z3.Bool(self.unused(name))
+        v, constraint = V.fresh(self.unused(name), *INT_TYPES[type_])
         st.facts.append(constraint)
         return v
 
@@ -470,7 +482,7 @@ class Prover:
         self.invariants(entry, invariants, "on entry")
         st = State(st.env, entry.facts, entry.abstracted)
         head = self.havoc(st, _assigned(body))
-        index, in_bounds = V.fresh(i, start.lo, max(start.hi, stop.hi))
+        index, in_bounds = V.fresh(self.unused(i), start.lo, max(start.hi, stop.hi))
         head.facts += [in_bounds, V.compare(">=", index, start),
                        z3.Or(V.compare("<=", index, stop), V.compare("==", index, start))]
         head.env[i] = index

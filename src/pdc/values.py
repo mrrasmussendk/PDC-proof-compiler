@@ -53,8 +53,8 @@ def const(n: int) -> IntV:
 
 
 def fresh(name: str, lo: int, hi: int) -> tuple[IntV, Any]:
-    """An arbitrary integer in [lo, hi], and the constraint that says so."""
-    v = IntV(z3.FreshConst(z3.BitVecSort(signed_width(lo, hi)), name), lo, hi)
+    """An arbitrary integer in [lo, hi], and the constraint that says so. The name must be unused."""
+    v = IntV(z3.BitVec(name, signed_width(lo, hi)), lo, hi)
     return v, in_range(v, lo, hi)
 
 
@@ -168,7 +168,8 @@ def floor_div(a: IntV, b: IntV) -> IntV:
     width = max(a.width, b.width) + 1
     x, y = a.at(width), b.at(width)
     # z3's bitvector % is smod (sign follows the divisor), which is Python's %.
-    quotient = (x - x % y) / y
+    # Without negative operands, unsigned division means the same and is far easier to solve.
+    quotient = z3.UDiv(x, y) if a.lo >= 0 and b.lo >= 0 else (x - x % y) / y
     need = signed_width(lo, hi)
     return IntV(z3.Extract(need - 1, 0, quotient) if need < width else quotient, lo, hi)
 
@@ -179,4 +180,5 @@ def modulo(a: IntV, b: IntV) -> IntV:
     hi = max(b.hi - 1, 0)
     if a.lo >= 0 and b.lo >= 0:
         hi = min(hi, a.hi)
-    return _make(lo, hi, lambda w: a.at(w) % b.at(w), a, b)
+    unsigned = a.lo >= 0 and b.lo >= 0
+    return _make(lo, hi, lambda w: z3.URem(a.at(w), b.at(w)) if unsigned else a.at(w) % b.at(w), a, b)

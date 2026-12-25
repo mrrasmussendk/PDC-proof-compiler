@@ -31,4 +31,5 @@ jobs:
           source: examples/good
           output: dist
           strict: "true"
-      - run: python -m pdc audit dist
+          cross-check: "true"
+      - run: python -m pdc audit dist --replay --cross-check

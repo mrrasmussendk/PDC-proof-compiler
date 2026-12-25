@@ -10,6 +10,7 @@ import pytest
 
 from pdc.module import parse
 from pdc.prover import prove_module
+from pdc.replay import proof_file, replay
 from pdc.values import INT_TYPES
 
 PARAMS = {"a": "i8", "b": "u8", "c": "i32", "d": "u32"}
@@ -41,8 +42,12 @@ def proves(body: str, inputs: dict[str, int], answer: int) -> bool:
               f"def f({params}) -> i64:\n{body}")
     module = parse(source.encode(), "f.py")
     assert not module.errors, module.errors
-    failures = prove_module(module)[0].failures
+    report = prove_module(module)[0]
+    failures = report.failures
     assert not any(f.rule in ("unsupported", "solver", "vacuous") for f in failures), (failures, source)
+    if not failures:
+        # Also in cvc5: catches wrong proofs as well as proof files that say something else.
+        assert replay(proof_file("f.py", module.functions["f"], report), report.proved, True, 10_000) == []
     return not failures
 
 

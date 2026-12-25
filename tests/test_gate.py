@@ -8,6 +8,10 @@ import pytest
 
 from pdc.build import MANIFEST, UsageError, audit, compile_tree, publish
 from pdc.cli import main
+from pdc.emit import emit
+from pdc.module import parse
+from pdc.replay import replay
+from pdc.translation import validate
 
 ROOT = Path(__file__).parent.parent
 IMPORT = ("from pdc import (case, decreases, ensures, invariant, requires, verify, "
@@ -131,7 +135,7 @@ def test_build_is_reproducible_standalone_and_audited(tmp_path):
     for seed, out in enumerate(outs):
         subprocess.run([sys.executable, "-m", "pdc", "build", "examples/good", "-o", str(out)],
                        cwd=ROOT, check=True, env={"PYTHONHASHSEED": str(seed), "PATH": ""})
-    for name in ("bits.py", MANIFEST):
+    for name in ("bits.py", MANIFEST, "pdc-proof/bits.py/gcd.smt2"):
         assert (outs[0] / name).read_bytes() == (outs[1] / name).read_bytes()
     assert "pdc" not in (outs[0] / "bits.py").read_text()
 
@@ -194,3 +198,66 @@ def test_github_annotations(tmp_path, monkeypatch, capsys):
 def test_examples_run_uncompiled():
     code = "import bits; assert bits.gcd(12, 18) == 6 and bits.popcount(255) == 8 and bits.rotl32(1, 4) == 16"
     subprocess.run([sys.executable, "-c", code], cwd=ROOT / "examples/good", check=True)
+
+
+BITS = (ROOT / "examples/good/bits.py").read_bytes()
+
+
+@pytest.mark.parametrize("good, bad", [
+    ("x >> 32 - n", "x >> 31 - n"),            # wrong code
+    ("count += x >> i & 1", "count += 1"),     # wrong code inside a loop
+    ("0 <= n <= 255", "0 <= n <= 256"),        # weaker type guard
+    ("not n < 32", "not n < 33"),              # weaker precondition guard
+    ("    if not b > 0:\n        raise ValueError('gcd: requires b > 0')\n", ""),
+    ("    count: int = 0", "    print()\n    count: int = 0"),
+    ("MASK32 = 4294967295", "MASK32 = 1"),
+    ("def gcd(a: int, b: int)", "def gcd(b: int, a: int)"),
+    ("def gcd(", "@print\ndef gcd("),
+    ("return x\n", "return x\nimport os\n"),
+])
+def test_translation_check_catches_a_wrong_compiler(good, bad):
+    module = parse(BITS, "bits.py")
+    output = emit(module, BITS)
+    assert validate(module, BITS, output) is None
+    before, _, after = output.decode().rpartition(good)
+    assert before
+    assert validate(module, BITS, (before + bad + after).encode()) is not None
+
+
+def test_miscompilation_fails_the_gate(monkeypatch):
+    monkeypatch.setattr("pdc.build.emit", lambda m, s: emit(m, s).replace(b"a + b", b"a - b"))
+    assert rules(compile_tree(ROOT / "examples/good")) == {"translation"}
+
+
+def test_erased_bodies_validate(tmp_path):
+    result = gate(tmp_path, """
+        @verify
+        def f(n: u8) -> u8:
+            for i in range(n):
+                invariant(i <= n)
+            if n > 3:
+                assert n > 2
+            else:
+                assert n < 4
+            return n
+        """)
+    assert result.ok, result.diagnostics
+
+
+def test_shipped_proofs_replay_in_two_solvers(tmp_path):
+    out = tmp_path / "out"
+    assert main(["build", str(ROOT / "examples/good"), "-o", str(out), "--cross-check"]) == 0
+    assert main(["audit", str(out), "--cross-check"]) == 0
+    proof = out / "pdc-proof/bits.py/popcount.smt2"
+    count = json.loads((out / MANIFEST).read_text())["proofs"]["pdc-proof/bits.py/popcount.smt2"]["obligations"]
+    assert replay(proof.read_bytes(), count, True, 10_000) == []
+
+    # A false, missing or unreadable obligation must never pass, in either solver.
+    text = proof.read_text()
+    false = "(set-logic QF_BV)\n(declare-fun x () Bool)\n(assert x)\n(check-sat)\n(reset)\n"
+    problems = " ".join(replay((text + false).encode(), count + 1, True, 10_000))
+    assert "z3 answered sat" in problems and "cvc5 answered sat" in problems
+    assert replay(b"", count, True, 10_000)
+    assert len(replay(b"(nonsense)\n(check-sat)\n(reset)\n", 1, True, 10_000)) == 2
+    proof.write_text(text + false)
+    assert main(["audit", str(out)]) == 1

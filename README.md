@@ -57,8 +57,23 @@ To make it block merges, mark the job as a required status check on the branch.
    unsafe YAML (S104), MD5/SHA-1 (S105), disabled TLS checks (S106), hidden Unicode (S107), compiled
    binaries (S108). Allow one with `# pdc: allow[S105] reason`; it is recorded in the manifest.
 3. **Cases**: each `@case` runs against the *compiled* code, only after steps 1 and 2 pass.
-4. **Bit-for-bit output**: the same source and tool versions give identical bytes. `pdc-manifest.json`
+4. **Translation check**: the compiled file is parsed again and compared with the proved source by a checker
+   that shares no code with the code generator. Only removed contracts and added guards may differ.
+5. **Bit-for-bit output**: the same source and tool versions give identical bytes. `pdc-manifest.json`
    records SHA-256 hashes, tool versions, and what was and was not proved.
+
+### The proof ships with the code
+
+`dist/pdc-proof/` holds every obligation in SMT-LIB 2, a standard format that other solvers read, with the
+theorem in plain words at the top of each file. `unsat` means no input can violate that obligation.
+
+```sh
+pdc build src -o dist --cross-check         # z3 and cvc5 must both agree (pip install cvc5)
+pdc audit dist --replay --cross-check       # a third party can solve all of it again
+```
+
+Replaying shows that the shipped obligations are true. To confirm that they belong to the shipped code,
+rebuild from source with the same tool versions and compare the manifest hash.
 
 The artifact is plain Python with contracts removed and entry guards added, so unverified callers cannot
 pass arguments the proof did not cover. It does not need PDC or Z3 at run time.
@@ -77,7 +92,8 @@ pass arguments the proof did not cover. It does not need PDC or Z3 at run time.
 ## What a pass does not mean
 
 - Unverified functions are only pattern-scanned. The summary and manifest list them.
-- A proof is only as good as its contract, and it trusts PDC's model, Z3 and CPython.
+- "Secure" is not one theorem. PDC proves the properties listed above and what your contracts say, nothing else.
+- A proof is only as good as its contract, and it trusts PDC's model of Python, the solver(s) and CPython.
 - PDC is not a sandbox: other code that patches a verified module at run time is not detected, and
   `@case` imports your module. Do not give the job secrets when it runs on untrusted pull requests.
 - Timing side channels are not checked; CPython integers are not constant-time.
