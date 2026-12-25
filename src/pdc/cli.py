@@ -8,7 +8,8 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .build import Result, UsageError, audit, compile_tree, publish
+from .build import Result, UsageError, audit, compile_tree, measure_strength, publish
+from .diagnostics import Diagnostic
 
 
 def _escape(text: str, prop: bool = False) -> str:
@@ -16,16 +17,24 @@ def _escape(text: str, prop: bool = False) -> str:
     return text.replace(":", "%3A").replace(",", "%2C") if prop else text
 
 
-def _show(result: Result) -> None:
-    for d in result.diagnostics:
+def _print(diagnostics: list[Diagnostic]) -> None:
+    for d in diagnostics:
         print(d)
         if os.environ.get("GITHUB_ACTIONS") == "true":
             print(f"::error file={_escape(d.path, True)},line={d.line},title=PDC {d.rule}::{_escape(d.message)}")
+
+
+def _show(result: Result) -> None:
+    _print(result.diagnostics)
     for s in result.suppressions:
         print(f"{s.path}:{s.line}: allowed [{s.rule}]: {s.reason}")
     functions = [n for fs in result.verified.values() for n in fs.values()]
     print(f"{len(functions)} function(s) proved, {sum(functions)} obligations, {result.cases} case(s) passed, "
           f"{sum(map(len, result.unverified.values()))} function(s) not verified")
+    for change in result.approved:
+        print(f"approved contract change: {change}")
+    if result.base:
+        print(f"{result.protected} earlier contract(s) compared with {result.base[:12]}")
 
 
 def _positive(text: str) -> float:
@@ -44,13 +53,17 @@ def main(argv: list[str] | None = None) -> int:
         p = commands.add_parser(name, help=text)
         p.add_argument("source", type=Path, help="file or import root")
         p.add_argument("--strict", action="store_true", help="fail if any function is not verified")
+        p.add_argument("--base", metavar="REF", help="fail if a contract is weaker than where this branch left REF")
         if name == "build":
             p.add_argument("-o", "--output", type=Path, required=True)
     p = commands.add_parser("audit", help="check an artifact against its manifest")
     p.add_argument("artifact", type=Path)
+    m = commands.add_parser("mutate", help="find contracts too weak to notice a bug")
+    m.add_argument("source", type=Path, help="file or import root")
     p.add_argument("--replay", action="store_true", help="solve every shipped proof obligation again")
-    for p in commands.choices.values():
-        p.add_argument("--cross-check", action="store_true", help="every obligation must also hold in cvc5")
+    for name, p in commands.choices.items():
+        if name != "mutate":
+            p.add_argument("--cross-check", action="store_true", help="every obligation must also hold in cvc5")
         p.add_argument("--timeout", type=_positive, default=10, help="solver seconds per obligation (default 10)")
     args = parser.parse_args(argv)
     timeout_ms = int(args.timeout * 1000)
@@ -62,8 +75,21 @@ def main(argv: list[str] | None = None) -> int:
                 print(problem)
             print("FAILED" if problems else f"OK  manifest sha256:{checksum}")
             return 1 if problems else 0
+        if args.command == "mutate":
+            problems_found, measured = measure_strength(args.source, timeout_ms)
+            _print(problems_found)
+            for path, functions in measured.items():
+                for s in functions:
+                    print(f"{path}: {s.name}: {s.caught} caught, {s.harmless} proved harmless, "
+                          f"{len(s.survivors)} missed")
+                    if s.ambiguity and not s.survivors:
+                        print(f"{path}: {s.name}: note: no bug got through, but {s.ambiguity}")
+            if not measured:
+                print("no verified functions to measure")
+            print("WEAK" if problems_found else "NO WEAK CONTRACT FOUND")
+            return 1 if problems_found or not measured else 0
         result = compile_tree(args.source, strict=args.strict, timeout_ms=timeout_ms,
-                              cross_check=args.cross_check)
+                              cross_check=args.cross_check, base=args.base)
         _show(result)
         if not result.ok:
             print("GATE FAILED" + (", nothing written" if args.command == "build" else ""))

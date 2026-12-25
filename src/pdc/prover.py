@@ -70,9 +70,14 @@ def loop_marker(s: ast.stmt) -> str | None:
     return None
 
 
+class _Stop(Exception):
+    pass
+
+
 class Prover:
-    def __init__(self, module: Module, fn: Function, timeout_ms: int):
-        self.module, self.fn, self.timeout_ms = module, fn, timeout_ms
+    def __init__(self, module: Module, fn: Function, timeout_ms: int, stop_at_first: bool = False):
+        self.module, self.fn, self.timeout_ms, self.stop_at_first = module, fn, timeout_ms, stop_at_first
+        self.returns: list[tuple[State, Value]] = []
         self.report = Report(fn.name, fn.node.lineno)
         self.types: dict[str, str] = dict(fn.params)
         self.entry: dict[str, Value] = {}
@@ -87,12 +92,18 @@ class Prover:
         failure = Failure(self.line, rule, message)
         if failure not in self.report.failures:
             self.report.failures.append(failure)
+        if self.stop_at_first:
+            raise _Stop
+
+    def solver(self, facts: list[Any], *more: Any) -> Any:
+        solver = z3.SolverFor("QF_BV")
+        solver.set("timeout", self.timeout_ms)
+        solver.add(*facts, *more)
+        return solver
 
     def prove(self, st: State, goal: Any, rule: str, message: str) -> None:
         if not self.assuming:
-            solver = z3.SolverFor("QF_BV")
-            solver.set("timeout", self.timeout_ms)
-            solver.add(*st.facts, z3.Not(goal))
+            solver = self.solver(st.facts, z3.Not(goal))
             answer = solver.check()
             if answer == z3.unsat:
                 self.report.proved += 1
@@ -107,14 +118,18 @@ class Prover:
                                 "simplify the contract or raise --timeout")
         st.facts.append(goal)  # report each root cause once
 
-    def counterexample(self, model: Any, st: State) -> str:
-        def show(v: Value) -> str:
-            if isinstance(v, IntV):
-                return str(model.eval(v.expr, model_completion=True).as_signed_long())
-            return str(z3.is_true(model.eval(v, model_completion=True)))
+    @staticmethod
+    def show(model: Any, v: Value) -> str:
+        if isinstance(v, IntV):
+            return str(model.eval(v.expr, model_completion=True).as_signed_long())
+        return str(z3.is_true(model.eval(v, model_completion=True)))
 
+    def inputs(self, model: Any) -> str:
+        return ", ".join(f"{k}={self.show(model, v)}" for k, v in self.entry.items()) or "any call"
+
+    def counterexample(self, model: Any, st: State) -> str:
         shown = {**(st.env if st.abstracted else {}), **self.entry}
-        text = ", ".join(f"{k}={show(v)}" for k, v in shown.items())
+        text = ", ".join(f"{k}={self.show(model, v)}" for k, v in shown.items())
         if not text:
             return ""
         if st.abstracted:
@@ -383,6 +398,7 @@ class Prover:
                 v = self.eval(st, s.value)
                 self.line = s.lineno
                 result = self.coerce(st, v, self.fn.returns, "return value")
+                self.returns.append((State({}, list(st.facts), st.abstracted), result))
                 for lam in self.fn.ensures:
                     goal = self.contract(st, lam, {**self.entry, "result": result})
                     self.prove(st, goal, "postcondition",
@@ -512,6 +528,12 @@ class Prover:
                     raise Unsupported(n, f"'{name}' is declared with two different types")
 
     def run(self) -> Report:
+        try:
+            return self._run()
+        except _Stop:
+            return self.report
+
+    def _run(self) -> Report:
         fn = self.fn
         try:
             self.declare()
@@ -521,9 +543,7 @@ class Prover:
             for lam in fn.requires:
                 self.line = lam.lineno
                 st.facts.append(self.contract(st, lam, self.entry))
-            solver = z3.SolverFor("QF_BV")
-            solver.set("timeout", self.timeout_ms)
-            solver.add(*st.facts)
+            solver = self.solver(st.facts)
             if solver.check() != z3.sat:
                 self.line = fn.node.lineno
                 self.fail("vacuous", "no input was found that satisfies the preconditions, "

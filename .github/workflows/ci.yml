@@ -18,11 +18,13 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e ".[dev]"
       - run: mypy
-      - run: pytest -q
+      - run: pytest -q -n auto
   gate:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -32,4 +34,5 @@ jobs:
           output: dist
           strict: "true"
           cross-check: "true"
+          base: ${{ github.base_ref && format('origin/{0}', github.base_ref) || '' }}
       - run: python -m pdc audit dist --replay --cross-check

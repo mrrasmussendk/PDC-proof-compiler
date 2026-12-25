@@ -20,6 +20,8 @@ from . import __version__
 from .diagnostics import Diagnostic
 from .emit import emit
 from .module import Module, parse
+from .mutation import Strength, strength
+from .protection import BaseError, compare, read_base
 from .prover import prove_module
 from .replay import proof_file, replay, solvers
 from .security import Suppression, scan
@@ -61,6 +63,9 @@ class Result:
     cases: int = 0
     outputs: dict[str, bytes] = field(default_factory=dict)
     sources: dict[str, bytes] = field(default_factory=dict)
+    base: str | None = None  # commit whose contracts were protected
+    protected: int = 0
+    approved: list[str] = field(default_factory=list)
     proofs: dict[str, tuple[bytes, int]] = field(default_factory=dict)  # path -> SMT-LIB, obligations
 
     @property
@@ -124,7 +129,8 @@ def require_solvers(cross_check: bool) -> None:
 
 
 def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000,
-                 case_timeout_s: int = 60, cross_check: bool = False) -> Result:
+                 case_timeout_s: int = 60, cross_check: bool = False,
+                 base: str | None = None) -> Result:
     require_solvers(cross_check)
     root, files = collect(target)
     result = Result()
@@ -170,6 +176,20 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
             if (problem := validate(module, data, output)) is not None:
                 result.diagnostics.append(Diagnostic(shown, 1, "translation", problem))
 
+    if base is not None:
+        try:
+            before = read_base(root, None if target.is_dir() else files, base)
+        except (BaseError, OSError) as e:
+            raise UsageError(str(e)) from e
+        allowed: dict[str, list[Suppression]] = {}
+        shown_as = {(root / rel).as_posix(): rel for rel in files}
+        for s in result.suppressions:
+            allowed.setdefault(shown_as[s.path], []).append(s)
+        result.base = before.commit
+        result.protected, weaker, result.approved = compare(
+            before, modules, allowed, {rel: path for path, rel in shown_as.items()}, root, timeout_ms)
+        result.diagnostics += weaker
+
     # Code runs only after everything has been proved and scanned.
     if result.ok:
         with tempfile.TemporaryDirectory() as tmp:
@@ -179,6 +199,29 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
                 result.cases += passed
                 result.diagnostics += failures
     return result
+
+
+def measure_strength(target: Path, timeout_ms: int = 10_000) -> tuple[list[Diagnostic], dict[str, list[Strength]]]:
+    """Mutate every proved function. The code must prove first; nothing is executed."""
+    root, files = collect(target)
+    problems: list[Diagnostic] = []
+    measured: dict[str, list[Strength]] = {}
+    for rel in (f for f in files if f.endswith(".py")):
+        shown = (root / rel).as_posix()
+        try:
+            module = parse((root / rel).read_bytes(), shown)
+        except (SyntaxError, ValueError, RecursionError) as e:
+            problems.append(Diagnostic(shown, getattr(e, "lineno", None) or 1, "syntax", str(e)))
+            continue
+        problems += [Diagnostic(shown, e.line or 1, "unsupported", e.message) for e in module.errors]
+        for report in prove_module(module, timeout_ms):
+            if report.failures:
+                problems += [Diagnostic(shown, f.line, f.rule, f"{report.name}: {f.message}") for f in report.failures]
+                continue
+            s = strength(module, module.functions[report.name], timeout_ms)
+            measured.setdefault(shown, []).append(s)
+            problems += [Diagnostic(shown, x.line, "weak-contract", f"{s.name}: {x.message}") for x in s.survivors]
+    return problems, measured
 
 
 def write(outputs: dict[str, bytes], out: Path) -> None:
@@ -197,6 +240,8 @@ def manifest(result: Result, root: Path, strict: bool, cross_check: bool = False
         "z3": z3.get_version_string(),
         "strict": strict,
         "cross_checked_with": f"cvc5 {version('cvc5')}" if cross_check else None,
+        "contracts_protected_since": result.base,
+        "contract_changes_approved": result.approved,
         "cases_passed": result.cases,
         "files": {rel: {
             "source_sha256": digest(result.sources[rel]),

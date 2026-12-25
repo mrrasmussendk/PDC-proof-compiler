@@ -44,6 +44,7 @@ As a GitHub Action (findings appear as annotations on the diff):
   with:
     source: src
     output: dist
+    base: origin/main   # needs actions/checkout with fetch-depth: 0
 ```
 
 To make it block merges, mark the job as a required status check on the branch.
@@ -78,6 +79,29 @@ rebuild from source with the same tool versions and compare the manifest hash.
 The artifact is plain Python with contracts removed and entry guards added, so unverified callers cannot
 pass arguments the proof did not cover. It does not need PDC or Z3 at run time.
 
+## Is the contract itself any good?
+
+A proof is only as good as its contract, and whoever writes the code, person or AI agent, can write a weak one.
+Two checks cover that.
+
+**`pdc mutate src`** breaks proved code on purpose, one operator or constant at a time, and proves it again:
+
+```
+bits.py:37: [weak-contract] popcount: 'x >> i' became 'x << i' and it still proves: for x=0 the contract allows both 32 and 31
+```
+
+It fails when a bug gets through. Bugs that change nothing are *proved* harmless and need no attention. No code
+is executed. It cannot find every weak contract; it notes the ones that allow more than one result.
+
+**`pdc check src --base origin/main`** (also on `build`) compares with the commit where your branch started.
+It proves that each contract still accepts every input it accepted and promises everything it promised. It fails
+when a contract got weaker, a `@case` was dropped, a verified function disappeared, or a new `allow` comment
+appeared. Stronger contracts and rewrites that mean the same pass.
+
+If a weaker contract is intended, a person adds the printed fingerprint and a reason to `.pdc-approvals` in the
+repository root, **on the base branch**: `3f2a9c0d1e4b5a67 limit raised for bulk import`. It is read from there, so
+a change cannot approve itself, provided that people and not agents can push to the base branch.
+
 ## Writing verified code
 
 - Integers are exact, as in Python. `a + b` never wraps; it must *fit* where you store or return it.
@@ -101,5 +125,5 @@ pass arguments the proof did not cover. It does not need PDC or Z3 at run time.
 
 ## Develop
 
-`pip install -e ".[dev]"`, then `pytest` and `mypy`. `tests/test_fuzz.py` compares the prover with CPython
+`pip install -e ".[dev]"`, then `pytest -n auto` and `mypy`. `tests/test_fuzz.py` compares the prover with CPython
 on random programs; extend it whenever you add an operator.
