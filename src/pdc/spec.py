@@ -1,0 +1,252 @@
+"""Prove that code is what a separately owned specification requires, and nothing else.
+
+A specification file mirrors a source file, with `...` as the body of each function. The
+implementer does not have to repeat or even see its properties: they are attached to the code
+here and proved. Unless the owner says otherwise, a specification must allow exactly one result
+per input. Proving it then fixes the code's behaviour for every input, bit for bit.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import hashlib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import z3
+
+from . import values as V
+from .diagnostics import Diagnostic, Unsupported
+from .module import Function, Module, parse
+from .mutation import ambiguity, code_nodes
+from .protection import weaknesses
+from .prover import Prover, State, is_docstring
+
+
+@dataclass
+class Spec:
+    root: Path
+    modules: dict[str, Module] = field(default_factory=dict)
+    contents: dict[str, bytes] = field(default_factory=dict)
+    problems: list[Diagnostic] = field(default_factory=list)
+
+    @property
+    def sha256(self) -> str:
+        parts = [f"{rel}\0{hashlib.sha256(data).hexdigest()}\n" for rel, data in sorted(self.contents.items())]
+        return hashlib.sha256("".join(parts).encode()).hexdigest()
+
+
+def _value(v: int | bool) -> object:
+    return z3.BoolVal(v) if isinstance(v, bool) else V.const(v)
+
+
+def _check_cases(module: Module, fn: Function, timeout_ms: int) -> list[tuple[int, str]]:
+    """The examples a person can check by hand must agree with the formulas."""
+    out = []
+    for c in fn.cases:
+        p = Prover(module, fn, timeout_ms)
+        p.line = c.line
+        st = State({}, [])
+        try:
+            env = {k: p.coerce(st, _value(v), fn.params[k], f"case argument '{k}'") for k, v in zip(fn.params, c.args)}
+            for lam in fn.requires:
+                p.prove(st, p.contract(st, lam, env), "spec", f"case breaks requires {ast.unparse(lam.body)}")
+            env["result"] = p.coerce(st, _value(c.result), fn.returns, "case result")
+            for r in fn.requirements:
+                p.prove(st, p.contract(st, r.property, env), "spec", f"case contradicts {r.id}")
+        except Unsupported as e:
+            out.append((c.line, e.message))
+        out += [(f.line, f.message) for f in p.report.failures]
+    return out
+
+
+def _check_function(module: Module, fn: Function, timeout_ms: int) -> list[tuple[int, str]]:
+    line = fn.node.lineno
+    if not fn.requirements:
+        return [(line, "has no requirement")]
+    p = Prover(module, fn, timeout_ms)
+    st = State({}, [])
+    try:
+        p.entry = {k: p.fresh(st, k, t) for k, t in fn.params.items()}
+        for lam in fn.requires:
+            st.facts.append(p.contract(st, lam, p.entry))
+        if p.report.failures:
+            return [(f.line, f.message) for f in p.report.failures]
+        if p.solver(st.facts).check() != z3.sat:
+            return [(line, "no input satisfies its requires")]
+        problems = _check_cases(module, fn, timeout_ms)
+        if not fn.cases:
+            problems.append((line, "needs a @case, so that a person can check the formulas against an example"))
+        if fn.open_result is None and (example := ambiguity(module, fn, timeout_ms)):
+            problems.append((line, f"does not fix the result: {example}. An implementer could choose; add a "
+                                   "requirement, or accept it with @open_result(\"reason\")"))
+        return problems
+    except Unsupported as e:
+        return [(e.line or line, e.message)]
+
+
+def load(root: Path, files: list[str], timeout_ms: int) -> Spec:
+    spec = Spec(root)
+    seen: dict[str, str] = {}
+    for rel in (f for f in files if f.endswith(".py")):
+        shown = (root / rel).as_posix()
+        data = spec.contents[rel] = (root / rel).read_bytes()
+
+        def report(line: int | None, message: str, path: str = shown) -> None:
+            spec.problems.append(Diagnostic(path, line or 1, "spec", message))
+
+        try:
+            module = parse(data, shown, spec=True)
+        except (SyntaxError, ValueError, RecursionError) as e:
+            report(getattr(e, "lineno", None), str(e))
+            continue
+        for problem in module.errors:
+            report(problem.line, problem.message)
+        for line, what in _extra_code(module):
+            report(line, f"{what} does not belong in a specification")
+        spec.modules[rel] = module
+        for fn in module.functions.values():
+            for line, message in _check_function(module, fn, timeout_ms):
+                report(line, f"{fn.name}: {message}")
+            for r in fn.requirements:
+                if r.id in seen:
+                    report(r.line, f"requirement {r.id} is also defined in {seen[r.id]}")
+                seen[r.id] = f"{shown}:{r.line}"
+    if not seen and not spec.problems:
+        spec.problems.append(Diagnostic(root.as_posix(), 1, "spec", "the specification has no requirements"))
+    return spec
+
+
+def _extra_code(module: Module) -> list[tuple[int, str]]:
+    """Module-level statements that are not part of what is proved."""
+    out = []
+    for s in module.tree.body:
+        if is_docstring(s) or isinstance(s, ast.ImportFrom) and s.module in ("pdc", "__future__") and not s.level:
+            continue
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if s.name in module.unverified:
+                out.append((s.lineno, f"unverified function '{s.name}'"))
+            continue
+        targets = s.targets if isinstance(s, ast.Assign) else [s.target] if isinstance(s, ast.AnnAssign) else []
+        if len(targets) == 1 and isinstance(targets[0], ast.Name) and targets[0].id in module.constants:
+            continue
+        out.append((s.lineno, f"module-level {type(s).__name__} statement"))
+    return out
+
+
+class _Inline(ast.NodeTransformer):
+    """The specification's own constants, so that the code cannot redefine them."""
+
+    def __init__(self, module: Module):
+        self.constants = module.constants
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        if node.id not in self.constants:
+            return node
+        literal = ast.parse(repr(self.constants[node.id]), mode="eval").body
+        for n in ast.walk(literal):
+            ast.copy_location(n, node)
+        return literal
+
+
+def attach(spec: Spec, rel: str, module: Module, shown: str) -> list[Diagnostic]:
+    """Add the specification of one file to its code, before proving. Reports what is missing or extra."""
+    out = [Diagnostic(shown, line, "beyond-spec", f"{what} cannot be proved") for line, what in _extra_code(module)]
+    wanted = spec.modules[rel].functions if rel in spec.modules else {}
+    for name, required in wanted.items():
+        fn = module.functions.get(name)
+        ids = ", ".join(r.id for r in required.requirements)
+        if fn is None:
+            out.append(Diagnostic(shown, 1, "spec", f"{ids}: function '{name}' is missing or not verified"))
+            continue
+        if list(fn.params) != list(required.params):
+            out.append(Diagnostic(shown, fn.node.lineno, "spec",
+                                  f"{ids}: {name} must take ({', '.join(required.params)})"))
+            continue
+        for r in required.requirements:
+            lam = _Inline(spec.modules[rel]).visit(copy.deepcopy(r.property))
+            lam.pdc_label = f"requirement {r.id} ({r.text})"
+            fn.ensures.append(lam)
+        fn.cases += required.cases
+
+    calls = {name: {n.func.id for n in ast.walk(fn.node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+             & module.functions.keys() for name, fn in module.functions.items()}
+    reached, todo = set(), [n for n in wanted if n in calls]
+    while todo:
+        name = todo.pop()
+        if name not in reached:
+            reached.add(name)
+            todo += calls[name]
+    for name, fn in module.functions.items():
+        if name not in reached:
+            out.append(Diagnostic(shown, fn.node.lineno, "beyond-spec", f"no requirement asks for '{name}'"))
+        elif name not in wanted and not name.startswith("_"):
+            out.append(Diagnostic(shown, fn.node.lineno, "beyond-spec",
+                                  f"helper '{name}' is callable from outside; name it '_{name}'"))
+    return out
+
+
+def conform(spec: Spec, rel: str, module: Module, shown: str, timeout_ms: int) -> list[Diagnostic]:
+    """After proving: the code accepts all it must accept, and does not leak secrets."""
+    out = []
+    for name, required in (spec.modules[rel].functions if rel in spec.modules else {}).items():
+        fn = module.functions.get(name)
+        if fn is None or list(fn.params) != list(required.params):
+            continue
+        out += [Diagnostic(shown, fn.node.lineno, "spec", f"{name}: differs from the specification: {p}")
+                for p in weaknesses(spec.modules[rel], required, module, fn, timeout_ms)]
+        out += [Diagnostic(shown, line, "secret", f"{name}: {message}")
+                for line, message in sorted(leaks(module, fn, frozenset(required.secrets), set()))]
+    return out
+
+
+def leaks(module: Module, fn: Function, secrets: frozenset[str],
+          seen: set[tuple[str, frozenset[str]]]) -> set[tuple[int, str]]:
+    """Places where a secret decides which operations run. Conservative: never misses one in the subset."""
+    if not secrets or (fn.name, secrets) in seen:
+        return set()
+    seen.add((fn.name, secrets))
+    tainted = set(secrets)
+
+    def is_secret(*nodes: ast.AST | None) -> bool:
+        return any(isinstance(n, ast.Name) and n.id in tainted for x in nodes if x for n in ast.walk(x))
+
+    nodes = list(code_nodes(fn.node))
+    size = -1
+    while size != len(tainted):
+        size = len(tainted)
+        for n in nodes:
+            if isinstance(n, ast.Assign) and is_secret(n.value):
+                tainted |= {t.id for x in n.targets for t in ast.walk(x) if isinstance(t, ast.Name)}
+            elif isinstance(n, (ast.AnnAssign, ast.AugAssign)) and is_secret(n.value) and isinstance(n.target, ast.Name):
+                tainted.add(n.target.id)
+
+    out: set[tuple[int, str]] = set()
+    guards = [n for lam in fn.requires for n in ast.walk(lam.body)]
+    for n in [*nodes, *guards]:
+        what = None
+        if isinstance(n, (ast.If, ast.While, ast.IfExp)) and is_secret(n.test):
+            what = "a branch or loop depends on a secret"
+        elif isinstance(n, ast.For) and is_secret(n.iter):
+            what = "the number of iterations depends on a secret"
+        elif isinstance(n, ast.BoolOp) and is_secret(*n.values[:-1]):
+            what = "'and'/'or' skips work depending on a secret; use & or |"
+        elif isinstance(n, ast.Compare) and len(n.ops) > 1 and is_secret(n):
+            what = "a chained comparison skips work depending on a secret"
+        elif isinstance(n, (ast.BinOp, ast.AugAssign)):
+            left, right = (n.left, n.right) if isinstance(n, ast.BinOp) else (n.target, n.value)
+            if isinstance(n.op, (ast.FloorDiv, ast.Mod)) and is_secret(left, right):
+                what = "division time depends on a secret"
+            elif isinstance(n.op, (ast.LShift, ast.RShift)) and is_secret(right):
+                what = "a shift amount depends on a secret"
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and is_secret(*n.args, *n.keywords):
+            if n.func.id in ("min", "max", "abs"):
+                what = f"{n.func.id}() branches on a secret"
+            elif (callee := module.functions.get(n.func.id)) is not None:
+                given = [*zip(callee.params, n.args), *((k.arg, k.value) for k in n.keywords)]
+                passed = frozenset(name for name, value in given if name and is_secret(value))
+                out |= leaks(module, callee, passed, seen)
+        if what:
+            out.add((getattr(n, "lineno", fn.node.lineno), what))
+    return out

@@ -35,4 +35,9 @@ jobs:
           strict: "true"
           cross-check: "true"
           base: ${{ github.base_ref && format('origin/{0}', github.base_ref) || '' }}
+      - uses: ./
+        with:
+          source: examples/agent/src
+          spec: examples/agent/spec
+          cross-check: "true"
       - run: python -m pdc audit dist --replay --cross-check

@@ -23,6 +23,43 @@ bugs.py:10: [overflow] midpoint_sum: return value may not fit in u32; counterexa
 bugs.py:25: [shift] low_bits: shift amount may be negative; counterexample: x=0, n=48
 ```
 
+## Prove that an agent built what the spec requires
+
+The spec and the code are separate. People own the spec; it has numbered requirements, in words and as formulas:
+
+```python
+# spec/access.py
+@requirement("ACCESS-1", "Never grant a right that the role does not have.",
+             lambda result, role: result & ~role == 0)
+...
+@case(0b1000_0011, 0b1000_0001, False, result=0b0000_0001)
+def grant(role: u8, requested: u8, confirmed: bool) -> u8: ...
+```
+
+The agent writes ordinary typed Python in a file with the same name, without contracts. Then:
+
+```sh
+pdc spec spec                                      # 1. is the spec itself complete? people review and merge it
+pdc check src --spec spec --base origin/main       # 2. does the agent's code do exactly that?
+```
+
+| The gate fails when | Because |
+| --- | --- |
+| The spec allows two results for any input | That gap is where a mistake or a backdoor fits. Accept one with `@open_result("reason")` |
+| A `@case` disagrees with a formula | The formula does not say what the person meant |
+| A requirement does not hold for even one input | It is proved for all inputs, and a failing one is shown |
+| The code rejects an input the spec allows | Requirements cannot be dodged with an exception |
+| There is code that no requirement needs, or that cannot be proved | Extra behaviour is unreviewed behaviour |
+| A `@secret` decides a branch, loop, shift amount or division | Which operations run would reveal it |
+| The change also edits the spec (with `--base`) | An implementer cannot move the goalposts |
+
+Together, for a spec without `@open_result`, this means the code returns exactly the specified result for every
+allowed input: no input exists on which it does something else. The manifest lists each requirement with its
+formula, the function, the proof file and the hash of the spec. See `examples/agent`.
+
+What stays with people is whether the formulas say what you want. No tool can prove that; the plain text, the
+formulas and the examples are printed together by `pdc spec` so that a person can judge it.
+
 ## Use
 
 ```sh
@@ -44,6 +81,7 @@ As a GitHub Action (findings appear as annotations on the diff):
   with:
     source: src
     output: dist
+    spec: spec          # optional
     base: origin/main   # needs actions/checkout with fetch-depth: 0
 ```
 
@@ -120,7 +158,8 @@ a change cannot approve itself, provided that people and not agents can push to 
 - A proof is only as good as its contract, and it trusts PDC's model of Python, the solver(s) and CPython.
 - PDC is not a sandbox: other code that patches a verified module at run time is not detected, and
   `@case` imports your module. Do not give the job secrets when it runs on untrusted pull requests.
-- Timing side channels are not checked; CPython integers are not constant-time.
+- `@secret` proves that secrets do not choose which Python operations run. It does not make each operation take
+  the same time: CPython integers are not constant-time. For hostile timing conditions use a vetted native library.
 - The manifest detects changes only if you trust the manifest. Sign it, or attest it in your release job.
 
 ## Develop

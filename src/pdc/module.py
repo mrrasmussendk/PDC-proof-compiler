@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass, field
 from typing import Iterator
 
@@ -10,7 +11,8 @@ from . import __all__ as PDC_NAMES
 from .diagnostics import Unsupported
 from .values import INT_TYPES
 
-CONTRACTS = {"requires", "ensures", "case", "verify"}
+SPEC_ONLY = {"requirement", "secret", "open_result"}
+CONTRACTS = {"requires", "ensures", "case", "verify"} | SPEC_ONLY
 LOOP_MARKERS = {"invariant", "decreases"}
 # Builtins the prover interprets or the emitted guards rely on.
 TRUSTED_BUILTINS = {"abs", "min", "max", "int", "bool", "range", "type", "ValueError"}
@@ -24,6 +26,14 @@ class Case:
 
 
 @dataclass
+class Requirement:
+    id: str
+    text: str
+    property: ast.Lambda
+    line: int
+
+
+@dataclass
 class Function:
     node: ast.FunctionDef
     params: dict[str, str]
@@ -32,6 +42,10 @@ class Function:
     ensures: list[ast.Lambda] = field(default_factory=list)
     cases: list[Case] = field(default_factory=list)
     locals: set[str] = field(default_factory=set)
+    # Specification files only:
+    requirements: list[Requirement] = field(default_factory=list)
+    secrets: set[str] = field(default_factory=set)
+    open_result: str | None = None
 
     @property
     def name(self) -> str:
@@ -94,7 +108,49 @@ def _literal(node: ast.expr) -> int | bool:
     return value  # type: ignore[return-value]
 
 
-def _parse_function(node: ast.FunctionDef) -> Function:
+def _contract_lambda(lam: ast.expr, name: str, fn: Function) -> ast.Lambda:
+    if not isinstance(lam, ast.Lambda):
+        raise Unsupported(lam, f"{name} needs a lambda")
+    la = lam.args
+    if la.vararg or la.kwarg or la.kwonlyargs or la.posonlyargs or la.defaults:
+        raise Unsupported(lam, "contract lambdas take plain parameters only")
+    bound = {p.arg for p in la.args}
+    unknown = bound - set(fn.params) - (set() if name == "requires" else {"result"})
+    if unknown:
+        raise Unsupported(lam, f"{name}: unknown parameter(s) {', '.join(sorted(unknown))}")
+    hidden = (_names(lam.body) - bound) & (fn.locals | {"result"})
+    if hidden:
+        raise Unsupported(lam, f"{name}: add {', '.join(sorted(hidden))} to the lambda's parameters")
+    return lam
+
+
+def _texts(d: ast.Call, args: list[ast.expr]) -> list[str]:
+    found = [a.value.strip() for a in args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+    if d.keywords or not args or len(found) != len(args) or not all(found):
+        raise Unsupported(d, "expected non-empty string literals")
+    return found
+
+
+def _parse_spec_decorator(fn: Function, d: ast.Call, name: str) -> None:
+    if name == "requirement":
+        if len(d.args) != 3:
+            raise Unsupported(d, "requirement takes an ID, a description and a lambda")
+        id_, text = _texts(d, d.args[:2])
+        if not re.fullmatch(r"[A-Z][A-Z0-9-]*", id_):
+            raise Unsupported(d, f"requirement ID '{id_}' must be capitals, digits and hyphens")
+        lam = _contract_lambda(d.args[2], name, fn)
+        fn.requirements.append(Requirement(id_, " ".join(text.split()), lam, d.lineno))
+        fn.ensures.append(lam)
+    elif name == "secret":
+        given = set(_texts(d, d.args))
+        if given - set(fn.params):
+            raise Unsupported(d, f"secret: unknown parameter(s) {', '.join(sorted(given - set(fn.params)))}")
+        fn.secrets |= given
+    else:
+        fn.open_result = " ".join(_texts(d, d.args))
+
+
+def _parse_function(node: ast.FunctionDef, spec: bool = False) -> Function:
     a = node.args
     if a.vararg or a.kwarg or a.kwonlyargs or a.posonlyargs or a.defaults:
         raise Unsupported(node, "verified functions take plain parameters only "
@@ -111,6 +167,13 @@ def _parse_function(node: ast.FunctionDef) -> Function:
         if isinstance(d, ast.Name) and d.id == "verify":
             continue
         name = d.func.id if isinstance(d, ast.Call) and isinstance(d.func, ast.Name) else None
+        if spec and isinstance(d, ast.Call) and name in SPEC_ONLY:
+            _parse_spec_decorator(fn, d, name)
+            continue
+        if name in SPEC_ONLY:
+            raise Unsupported(d, f"{name} belongs in the specification, not in the code")
+        if spec and name == "ensures":
+            raise Unsupported(d, "use requirement(ID, text, lambda) in a specification")
         if not isinstance(d, ast.Call) or name not in {"requires", "ensures", "case"}:
             raise Unsupported(d, "verified functions cannot have other decorators: "
                                  "they could change what the function does")
@@ -120,24 +183,18 @@ def _parse_function(node: ast.FunctionDef) -> Function:
             fn.cases.append(Case(d.lineno, [_literal(x) for x in d.args],
                                  _literal(d.keywords[0].value)))
             continue
-        if len(d.args) != 1 or d.keywords or not isinstance(d.args[0], ast.Lambda):
+        if len(d.args) != 1 or d.keywords:
             raise Unsupported(d, f"{name} takes exactly one lambda")
-        lam = d.args[0]
-        la = lam.args
-        if la.vararg or la.kwarg or la.kwonlyargs or la.posonlyargs or la.defaults:
-            raise Unsupported(lam, "contract lambdas take plain parameters only")
-        bound = {p.arg for p in la.args}
-        unknown = bound - set(params) - ({"result"} if name == "ensures" else set())
-        if unknown:
-            raise Unsupported(lam, f"{name}: unknown parameter(s) {', '.join(sorted(unknown))}")
-        hidden = (_names(lam.body) - bound) & (fn.locals | {"result"})
-        if hidden:
-            raise Unsupported(lam, f"{name}: add {', '.join(sorted(hidden))} to the lambda's parameters")
+        lam = _contract_lambda(d.args[0], name, fn)
         (fn.requires if name == "requires" else fn.ensures).append(lam)
+    if spec:
+        body = node.body[1:] if isinstance(node.body[0], ast.Expr) and ast.get_docstring(node) else node.body
+        if [ast.unparse(x) for x in body] != ["..."]:
+            raise Unsupported(node, "the body of a function in a specification is just '...'")
     return fn
 
 
-def parse(source: bytes, path: str) -> Module:
+def parse(source: bytes, path: str, spec: bool = False) -> Module:
     """Raises SyntaxError or ValueError when the source cannot be parsed."""
     tree = ast.parse(source, path)
     errors: list[Unsupported] = []
@@ -175,7 +232,7 @@ def parse(source: bytes, path: str) -> Module:
             errors.append(Unsupported(f, f"'{f.name}': import {', '.join(sorted(foreign))} from pdc"))
             continue
         try:
-            functions[f.name] = _parse_function(f)
+            functions[f.name] = _parse_function(f, spec)
         except Unsupported as e:
             errors.append(e)
     for n in ast.walk(tree):

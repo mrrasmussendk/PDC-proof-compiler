@@ -402,7 +402,7 @@ class Prover:
                 for lam in self.fn.ensures:
                     goal = self.contract(st, lam, {**self.entry, "result": result})
                     self.prove(st, goal, "postcondition",
-                               f"postcondition on line {lam.lineno} may not hold")
+                               getattr(lam, "pdc_label", f"postcondition on line {lam.lineno}") + " may not hold")
                 return None
             case ast.If():
                 return self.if_(st, s)

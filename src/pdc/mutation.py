@@ -44,7 +44,7 @@ class Strength:
     survivors: list[Survivor] = field(default_factory=list)
 
 
-def _nodes(node: ast.AST) -> Iterator[ast.AST]:
+def code_nodes(node: ast.AST) -> Iterator[ast.AST]:
     """Code that runs: not contracts, invariants, asserts, docstrings or annotations."""
     if isinstance(node, ast.stmt) and (loop_marker(node) or is_docstring(node) or isinstance(node, ast.Assert)):
         return
@@ -54,7 +54,7 @@ def _nodes(node: ast.AST) -> Iterator[ast.AST]:
             continue
         for child in value if isinstance(value, list) else [value]:
             if isinstance(child, ast.AST):
-                yield from _nodes(child)
+                yield from code_nodes(child)
 
 
 def _edits(node: ast.AST) -> list[Callable[[Any], None]]:
@@ -85,10 +85,10 @@ def _edits(node: ast.AST) -> list[Callable[[Any], None]]:
 
 
 def mutants(fn: Function) -> Iterator[tuple[int, str, Function]]:
-    for index, node in enumerate(_nodes(fn.node)):
+    for index, node in enumerate(code_nodes(fn.node)):
         for edit in _edits(node):
             changed = copy.deepcopy(fn.node)
-            target = next(n for i, n in enumerate(_nodes(changed)) if i == index)
+            target = next(n for i, n in enumerate(code_nodes(changed)) if i == index)
             edit(target)
             yield (getattr(node, "lineno", fn.node.lineno),
                    f"'{ast.unparse(node)}' became '{ast.unparse(target)}'", replace(fn, node=changed))
@@ -98,7 +98,7 @@ def _differ(a: Any, b: Any) -> Any:
     return V.compare("!=", a, b) if isinstance(a, IntV) else a != b
 
 
-def _ambiguity(module: Module, fn: Function, timeout_ms: int) -> str | None:
+def ambiguity(module: Module, fn: Function, timeout_ms: int) -> str | None:
     """None when the contract allows only one result per input, else an example of two."""
     p = Prover(module, fn, timeout_ms)
     st = State({}, [])
@@ -148,7 +148,7 @@ def strength(module: Module, fn: Function, timeout_ms: int) -> Strength:
         return out
     original = Prover(module, fn, timeout_ms)
     original.run()
-    ambiguity = out.ambiguity = _ambiguity(module, fn, timeout_ms)
+    unclear = out.ambiguity = ambiguity(module, fn, timeout_ms)
     for line, what, mutant in mutants(fn):
         prover = Prover(module, mutant, timeout_ms, stop_at_first=True)
         failures = prover.run().failures
@@ -158,9 +158,9 @@ def strength(module: Module, fn: Function, timeout_ms: int) -> Strength:
             else:
                 out.caught += 1
             continue
-        example = "" if ambiguity is None else _difference(original, prover)
+        example = "" if unclear is None else _difference(original, prover)
         if example == "":
             out.harmless += 1
         else:
-            out.survivors.append(Survivor(line, f"{what} and it still proves: {example or ambiguity}"))
+            out.survivors.append(Survivor(line, f"{what} and it still proves: {example or unclear}"))
     return out

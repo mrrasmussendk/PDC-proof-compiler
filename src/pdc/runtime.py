@@ -72,6 +72,21 @@ def case(*args: Any, result: Any) -> Callable[[F], F]:
     return lambda fn: fn
 
 
+def requirement(id: str, text: str, property: Callable[..., bool]) -> Callable[[F], F]:
+    """Specification files only: one numbered requirement, in words and as a formula."""
+    return lambda fn: fn
+
+
+def secret(*parameters: str) -> Callable[[F], F]:
+    """Specification files only: these parameters may not influence which operations run."""
+    return lambda fn: fn
+
+
+def open_result(reason: str) -> Callable[[F], F]:
+    """Specification files only: accept that more than one result is correct."""
+    return lambda fn: fn
+
+
 def verify(fn: F) -> F:
     """Verify a function that has no other contract."""
     return fn

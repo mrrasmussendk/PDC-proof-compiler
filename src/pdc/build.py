@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ from .module import Module, parse
 from .mutation import Strength, strength
 from .protection import BaseError, compare, read_base
 from .prover import prove_module
+from .spec import Spec, attach, conform, load
 from .replay import proof_file, replay, solvers
 from .security import Suppression, scan
 from .translation import validate
@@ -63,6 +65,7 @@ class Result:
     cases: int = 0
     outputs: dict[str, bytes] = field(default_factory=dict)
     sources: dict[str, bytes] = field(default_factory=dict)
+    spec: Spec | None = None
     base: str | None = None  # commit whose contracts were protected
     protected: int = 0
     approved: list[str] = field(default_factory=list)
@@ -121,6 +124,25 @@ def run_cases(root: Path, rel: str, module: Module, shown: str, timeout_s: int) 
     return len(spec) - len(failures), [Diagnostic(shown, line, "case", text) for line, text in failures]
 
 
+def load_spec(path: Path, timeout_ms: int = 10_000) -> Spec:
+    root, files = collect(path)
+    return load(root, files, timeout_ms)
+
+
+def _spec_unchanged(spec: Spec, path: Path, ref: str) -> list[Diagnostic]:
+    """The specification must have been agreed before this change, not written by it."""
+    before = read_base(spec.root, None if path.is_dir() else [path.name], ref)
+    names = sorted(rel for rel in before.files.keys() | spec.contents.keys()
+                   if before.files.get(rel) != spec.contents.get(rel))
+    return [Diagnostic((spec.root / rel).as_posix(), 1, "spec", "this change also changes the specification; "
+                       "agree on the specification in a change of its own first") for rel in names]
+
+
+def _overlap(a: Path, b: Path) -> bool:
+    a, b = a.resolve(), b.resolve()
+    return a == b or a in b.parents or b in a.parents
+
+
 def require_solvers(cross_check: bool) -> None:
     try:
         solvers(cross_check)
@@ -130,11 +152,19 @@ def require_solvers(cross_check: bool) -> None:
 
 def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000,
                  case_timeout_s: int = 60, cross_check: bool = False,
-                 base: str | None = None) -> Result:
+                 base: str | None = None, spec_path: Path | None = None) -> Result:
     require_solvers(cross_check)
     root, files = collect(target)
     result = Result()
     modules: dict[str, Module] = {}
+    spec = None
+    if spec_path is not None:
+        if _overlap(spec_path, target):
+            raise UsageError("the specification must be outside the source tree")
+        spec = result.spec = load_spec(spec_path, timeout_ms)
+        result.diagnostics += spec.problems
+        result.diagnostics += [Diagnostic((root / rel).as_posix(), 1, "spec", "required by the specification, but missing")
+                               for rel in sorted(spec.modules.keys() - set(files))]
     for rel in files:
         shown = (root / rel).as_posix()
         data = result.sources[rel] = (root / rel).read_bytes()
@@ -153,6 +183,8 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
         result.diagnostics += found
         result.suppressions += suppressed
         result.diagnostics += [Diagnostic(shown, e.line or 1, "unsupported", e.message) for e in module.errors]
+        if spec:
+            result.diagnostics += attach(spec, rel, module, shown)
         for report in prove_module(module, timeout_ms):
             result.diagnostics += [Diagnostic(shown, f.line, f.rule, f"{report.name}: {f.message}")
                                    for f in report.failures]
@@ -165,6 +197,8 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
                     result.diagnostics += [
                         Diagnostic(shown, report.line, "cross-check", f"{report.name}: {p}")
                         for p in replay(proof, report.proved, True, timeout_ms)]
+        if spec:
+            result.diagnostics += conform(spec, rel, module, shown, timeout_ms)
         if module.unverified:
             result.unverified[rel] = module.unverified
             if strict:
@@ -179,6 +213,8 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
     if base is not None:
         try:
             before = read_base(root, None if target.is_dir() else files, base)
+            if spec and spec_path:
+                result.diagnostics += _spec_unchanged(spec, spec_path, base)
         except (BaseError, OSError) as e:
             raise UsageError(str(e)) from e
         allowed: dict[str, list[Suppression]] = {}
@@ -231,6 +267,19 @@ def write(outputs: dict[str, bytes], out: Path) -> None:
         path.write_bytes(data)
 
 
+def requirements(result: Result) -> dict[str, dict[str, object]]:
+    """Every requirement, what was proved for it, and where. Only meaningful when the gate passed."""
+    return {r.id: {
+        "text": r.text,
+        "property": ast.unparse(r.property.body),
+        "function": f"{rel}:{fn.name}",
+        "proof": f"{PROOFS}/{rel}/{fn.name}.smt2",
+        "result": "left open: " + fn.open_result if fn.open_result else "exactly one result per input",
+        "secrets": sorted(fn.secrets),
+    } for rel, module in (result.spec.modules if result.spec else {}).items()
+        for fn in module.functions.values() for r in fn.requirements}
+
+
 def manifest(result: Result, root: Path, strict: bool, cross_check: bool = False) -> bytes:
     """Deliberately has no timestamps or absolute paths: same input, same bytes."""
     prefix = root.as_posix() + "/"
@@ -240,6 +289,8 @@ def manifest(result: Result, root: Path, strict: bool, cross_check: bool = False
         "z3": z3.get_version_string(),
         "strict": strict,
         "cross_checked_with": f"cvc5 {version('cvc5')}" if cross_check else None,
+        "spec_sha256": result.spec.sha256 if result.spec else None,
+        "requirements": requirements(result),
         "contracts_protected_since": result.base,
         "contract_changes_approved": result.approved,
         "cases_passed": result.cases,

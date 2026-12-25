@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import sys
 from pathlib import Path
 
 from . import __version__
-from .build import Result, UsageError, audit, compile_tree, measure_strength, publish
+from .build import Result, UsageError, audit, compile_tree, load_spec, measure_strength, publish, requirements
 from .diagnostics import Diagnostic
 
 
@@ -37,6 +38,14 @@ def _show(result: Result) -> None:
         print(f"{result.protected} earlier contract(s) compared with {result.base[:12]}")
 
 
+def _show_requirements(result: Result) -> None:
+    for id_, r in requirements(result).items():
+        print(f"proved {id_}: {r['text']}\n       {r['property']}\n       {r['function']}, {r['result']}"
+              + (f", secret: {', '.join(r['secrets'])}" if isinstance(r["secrets"], list) and r["secrets"] else ""))
+    if result.spec:
+        print(f"specification sha256:{result.spec.sha256}")
+
+
 def _positive(text: str) -> float:
     value = float(text)
     if not 0 < value < 1e6:
@@ -54,15 +63,18 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("source", type=Path, help="file or import root")
         p.add_argument("--strict", action="store_true", help="fail if any function is not verified")
         p.add_argument("--base", metavar="REF", help="fail if a contract is weaker than where this branch left REF")
+        p.add_argument("--spec", type=Path, help="prove that the code is exactly what this specification requires")
         if name == "build":
             p.add_argument("-o", "--output", type=Path, required=True)
     p = commands.add_parser("audit", help="check an artifact against its manifest")
     p.add_argument("artifact", type=Path)
+    p_spec = commands.add_parser("spec", help="check a specification before anyone implements it")
+    p_spec.add_argument("source", type=Path, help="specification file or folder")
     m = commands.add_parser("mutate", help="find contracts too weak to notice a bug")
     m.add_argument("source", type=Path, help="file or import root")
     p.add_argument("--replay", action="store_true", help="solve every shipped proof obligation again")
     for name, p in commands.choices.items():
-        if name != "mutate":
+        if name not in ("mutate", "spec"):
             p.add_argument("--cross-check", action="store_true", help="every obligation must also hold in cvc5")
         p.add_argument("--timeout", type=_positive, default=10, help="solver seconds per obligation (default 10)")
     args = parser.parse_args(argv)
@@ -75,6 +87,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(problem)
             print("FAILED" if problems else f"OK  manifest sha256:{checksum}")
             return 1 if problems else 0
+        if args.command == "spec":
+            spec = load_spec(args.source, timeout_ms)
+            _print(spec.problems)
+            for module in spec.modules.values():
+                for fn in module.functions.values():
+                    for r in fn.requirements:
+                        print(f"{r.id}: {r.text}\n    {ast.unparse(r.property.body)}")
+                    for c in fn.cases:
+                        print(f"    example: {fn.name}({', '.join(map(str, c.args))}) = {c.result}")
+                    if fn.open_result:
+                        print(f"    {fn.name}: more than one result is accepted: {fn.open_result}")
+            print("SPECIFICATION HAS GAPS" if spec.problems else f"SPECIFICATION OK  sha256:{spec.sha256}")
+            return 1 if spec.problems else 0
         if args.command == "mutate":
             problems_found, measured = measure_strength(args.source, timeout_ms)
             _print(problems_found)
@@ -89,11 +114,13 @@ def main(argv: list[str] | None = None) -> int:
             print("WEAK" if problems_found else "NO WEAK CONTRACT FOUND")
             return 1 if problems_found or not measured else 0
         result = compile_tree(args.source, strict=args.strict, timeout_ms=timeout_ms,
-                              cross_check=args.cross_check, base=args.base)
+                              cross_check=args.cross_check, base=args.base,
+                              spec_path=args.spec)
         _show(result)
         if not result.ok:
             print("GATE FAILED" + (", nothing written" if args.command == "build" else ""))
             return 1
+        _show_requirements(result)
         if args.command == "build":
             checksum = publish(result, args.source, args.output, args.strict, args.cross_check)
             print(f"wrote {args.output}  manifest sha256:{checksum}")

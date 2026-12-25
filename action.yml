@@ -10,6 +10,9 @@ inputs:
   strict:
     description: Set to "true" to fail when a function is not verified
     default: "false"
+  spec:
+    description: Specification to prove the code against; with base set, it may not change in the same change
+    default: ""
   base:
     description: Git ref to protect contracts against, such as origin/main (needs fetch-depth 0)
     default: ""
@@ -29,12 +32,14 @@ runs:
         OUTPUT: ${{ inputs.output }}
         STRICT: ${{ inputs.strict }}
         CROSS_CHECK: ${{ inputs.cross-check }}
+        SPEC: ${{ inputs.spec }}
         BASE: ${{ inputs.base }}
         TIMEOUT: ${{ inputs.timeout }}
       run: |
         python -m pip install --quiet "$ACTION_PATH"
         args=(--timeout "$TIMEOUT")
         if [ "$STRICT" = "true" ]; then args+=(--strict); fi
+        if [ -n "$SPEC" ]; then args+=("--spec=$SPEC"); fi
         if [ -n "$BASE" ]; then args+=("--base=$BASE"); fi
         if [ "$CROSS_CHECK" = "true" ]; then
           python -m pip install --quiet "$ACTION_PATH[cross-check]"
