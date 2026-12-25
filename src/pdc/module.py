@@ -1,0 +1,209 @@
+"""Front end: find the functions to verify and make sure their names mean what they say."""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass, field
+from typing import Iterator
+
+from . import __all__ as PDC_NAMES
+from .diagnostics import Unsupported
+from .values import INT_TYPES
+
+CONTRACTS = {"requires", "ensures", "case", "verify"}
+LOOP_MARKERS = {"invariant", "decreases"}
+# Builtins the prover interprets or the emitted guards rely on.
+TRUSTED_BUILTINS = {"abs", "min", "max", "int", "bool", "range", "type", "ValueError"}
+
+
+@dataclass
+class Case:
+    line: int
+    args: list[int | bool]
+    result: int | bool
+
+
+@dataclass
+class Function:
+    node: ast.FunctionDef
+    params: dict[str, str]
+    returns: str
+    requires: list[ast.Lambda] = field(default_factory=list)
+    ensures: list[ast.Lambda] = field(default_factory=list)
+    cases: list[Case] = field(default_factory=list)
+    locals: set[str] = field(default_factory=set)
+
+    @property
+    def name(self) -> str:
+        return self.node.name
+
+
+@dataclass
+class Module:
+    tree: ast.Module
+    functions: dict[str, Function]
+    constants: dict[str, int | bool]
+    unverified: list[str]
+    errors: list[Unsupported]
+
+
+def type_name(annotation: ast.expr | None, what: str, where: ast.AST) -> str:
+    if isinstance(annotation, ast.Name) and (annotation.id in INT_TYPES or annotation.id == "bool"):
+        return annotation.id
+    if isinstance(annotation, ast.Name) and annotation.id == "int":
+        raise Unsupported(annotation, f"{what}: plain int has no width; use e.g. u32 or i64")
+    raise Unsupported(annotation or where,
+                      f"{what} needs a type: bool, " + ", ".join(sorted(INT_TYPES)))
+
+
+def _names(node: ast.AST | None) -> set[str]:
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} if node else set()
+
+
+def _bindings(nodes: list[ast.stmt]) -> Iterator[str]:
+    """Every binding of a name at module scope, conservatively."""
+    todo: list[ast.AST] = list(nodes)
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield n.name
+            todo += n.decorator_list
+            if not isinstance(n, ast.ClassDef):
+                todo += [d for d in (*n.args.defaults, *n.args.kw_defaults) if d]
+            continue
+        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            yield n.id
+        elif isinstance(n, ast.alias):
+            yield (n.asname or n.name).split(".")[0]
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            yield n.name
+        elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
+            yield n.name
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            yield n.rest
+        todo += ast.iter_child_nodes(n)
+
+
+def _literal(node: ast.expr) -> int | bool:
+    try:
+        value = ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        value = None
+    if type(value) not in (int, bool):
+        raise Unsupported(node, "expected an integer or bool literal")
+    return value  # type: ignore[return-value]
+
+
+def _parse_function(node: ast.FunctionDef) -> Function:
+    a = node.args
+    if a.vararg or a.kwarg or a.kwonlyargs or a.posonlyargs or a.defaults:
+        raise Unsupported(node, "verified functions take plain parameters only "
+                                "(no defaults, *args or keyword-only)")
+    params = {p.arg: type_name(p.annotation, f"parameter '{p.arg}'", p) for p in a.args}
+    fn = Function(node, params, type_name(node.returns, "return value", node))
+    fn.locals = set(params) | {n.id for s in node.body for n in ast.walk(s)
+                               if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    reserved = fn.locals & (TRUSTED_BUILTINS | set(PDC_NAMES) | {"result"})
+    if reserved:
+        raise Unsupported(node, f"reserved name used as a variable: {', '.join(sorted(reserved))}")
+
+    for d in node.decorator_list:
+        if isinstance(d, ast.Name) and d.id == "verify":
+            continue
+        name = d.func.id if isinstance(d, ast.Call) and isinstance(d.func, ast.Name) else None
+        if not isinstance(d, ast.Call) or name not in {"requires", "ensures", "case"}:
+            raise Unsupported(d, "verified functions cannot have other decorators: "
+                                 "they could change what the function does")
+        if name == "case":
+            if len(d.args) != len(params) or [k.arg for k in d.keywords] != ["result"]:
+                raise Unsupported(d, f"case needs {len(params)} positional argument(s) and result=")
+            fn.cases.append(Case(d.lineno, [_literal(x) for x in d.args],
+                                 _literal(d.keywords[0].value)))
+            continue
+        if len(d.args) != 1 or d.keywords or not isinstance(d.args[0], ast.Lambda):
+            raise Unsupported(d, f"{name} takes exactly one lambda")
+        lam = d.args[0]
+        la = lam.args
+        if la.vararg or la.kwarg or la.kwonlyargs or la.posonlyargs or la.defaults:
+            raise Unsupported(lam, "contract lambdas take plain parameters only")
+        bound = {p.arg for p in la.args}
+        unknown = bound - set(params) - ({"result"} if name == "ensures" else set())
+        if unknown:
+            raise Unsupported(lam, f"{name}: unknown parameter(s) {', '.join(sorted(unknown))}")
+        hidden = (_names(lam.body) - bound) & (fn.locals | {"result"})
+        if hidden:
+            raise Unsupported(lam, f"{name}: add {', '.join(sorted(hidden))} to the lambda's parameters")
+        (fn.requires if name == "requires" else fn.ensures).append(lam)
+    return fn
+
+
+def parse(source: bytes, path: str) -> Module:
+    """Raises SyntaxError or ValueError when the source cannot be parsed."""
+    tree = ast.parse(source, path)
+    errors: list[Unsupported] = []
+    imported: set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import) and any(x.name.split(".")[0] == "pdc" for x in n.names):
+            errors.append(Unsupported(n, "write 'from pdc import ...' so contracts are recognised"))
+        if isinstance(n, ast.ImportFrom) and not n.level and (n.module or "").split(".")[0] == "pdc":
+            bad = [x.name for x in n.names if x.asname or x.name not in PDC_NAMES]
+            if bad or n not in tree.body or n.module != "pdc":
+                errors.append(Unsupported(n, "import pdc names at the top level, directly from "
+                                             "'pdc', without 'as' or '*'"))
+            imported |= {x.name for x in n.names}
+
+    functions: dict[str, Function] = {}
+    unverified: list[str] = []
+    owned: set[ast.AST] = set()  # nodes in which contract names are legitimate
+    for f in ast.walk(tree):
+        if not isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        used = set().union(*(_names(d) for d in f.decorator_list)) & CONTRACTS & imported
+        annotations = [p.annotation for p in (*f.args.posonlyargs, *f.args.args, *f.args.kwonlyargs)]
+        typed = set().union(*(_names(x) for x in (*annotations, f.returns))) & set(INT_TYPES) & imported
+        top_level = f in tree.body and isinstance(f, ast.FunctionDef)
+        if not used and not (typed and top_level):
+            unverified.append(f.name)
+            continue
+        owned.update(ast.walk(f))
+        if not top_level:
+            errors.append(Unsupported(f, f"'{f.name}': only top-level, non-async functions can be verified"))
+            continue
+        assert isinstance(f, ast.FunctionDef)
+        foreign = _names(f) & set(PDC_NAMES) - imported
+        if foreign:
+            errors.append(Unsupported(f, f"'{f.name}': import {', '.join(sorted(foreign))} from pdc"))
+            continue
+        try:
+            functions[f.name] = _parse_function(f)
+        except Unsupported as e:
+            errors.append(e)
+    for n in ast.walk(tree):
+        if (isinstance(n, ast.Name) and n not in owned
+                and n.id in (CONTRACTS | LOOP_MARKERS) & imported):
+            errors.append(Unsupported(n, f"'{n.id}' has no effect here: this code is not verified"))
+
+    bound = list(_bindings(tree.body))
+    bound += [x for n in ast.walk(tree) if isinstance(n, ast.Global) for x in n.names]
+    counts = {x: bound.count(x) for x in set(bound)}
+    constants: dict[str, int | bool] = {}
+    for s in tree.body:
+        target = s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else (
+            s.target if isinstance(s, ast.AnnAssign) else None)
+        value = s.value if isinstance(s, (ast.Assign, ast.AnnAssign)) else None
+        if isinstance(target, ast.Name) and value is not None and counts[target.id] == 1:
+            try:
+                constants[target.id] = _literal(value)
+            except Unsupported:
+                pass
+
+    if functions:
+        if "*" in counts:
+            errors.append(Unsupported(None, "star imports could replace verified names"))
+        for name in sorted(counts):
+            limit = 0 if name in TRUSTED_BUILTINS else 1
+            if name in functions or name in imported or name in TRUSTED_BUILTINS:
+                if counts[name] > limit:
+                    errors.append(Unsupported(None, f"'{name}' is redefined in this module, "
+                                                    "so the proof would not describe what runs"))
+    return Module(tree, functions, constants, unverified, errors)

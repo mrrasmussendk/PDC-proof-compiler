@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdc-proof-compiler"
+version = "0.1.0"
+description = "A proof-checking Python compiler that acts as a CI/CD gate"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["z3-solver>=4.12"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "mypy>=1.10"]
+
+[project.scripts]
+pdc = "pdc.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+files = ["src"]
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = "z3.*"
+ignore_missing_imports = true
+follow_imports = "skip"
