@@ -14,7 +14,7 @@ from typing import Any, Callable, Iterator
 import z3
 
 from .module import Function, Module
-from .prover import Prover, State, is_docstring, loop_marker
+from .prover import Prover, Report, State, is_docstring, loop_marker
 
 _OPERATORS: dict[type[ast.AST], type[ast.AST]] = {
     ast.Add: ast.Sub, ast.Sub: ast.Add, ast.Mult: ast.Add, ast.FloorDiv: ast.Mult, ast.Mod: ast.FloorDiv,
@@ -92,7 +92,7 @@ def mutants(fn: Function) -> Iterator[tuple[int, str, Function]]:
                    f"'{ast.unparse(node)}' became '{ast.unparse(target)}'", replace(fn, node=changed))
 
 
-def ambiguity(module: Module, fn: Function, timeout_ms: int) -> str | None:
+def ambiguity(module: Module, fn: Function, timeout_ms: int, proof: Report | None = None) -> str | None:
     """None when the contract allows only one result per input, else an example of two."""
     p = Prover(module, fn, timeout_ms)
     st = State({}, [])
@@ -103,9 +103,14 @@ def ambiguity(module: Module, fn: Function, timeout_ms: int) -> str | None:
     for r in results:
         for lam in fn.ensures:
             st.facts.append(p.contract(st, lam, {**p.entry, "result": r}, assume=True))
-    solver = p.solver(st.facts, z3.Not(p.equal(*results)))
+    different = z3.Not(p.equal(*results))
+    solver = p.solver(st.facts, different)
     answer = solver.check()
     if answer == z3.unsat:
+        if proof:
+            p.export("not: the requirements allow only one result per input", *st.facts, different)
+            proof.proved += 1
+            proof.queries += p.report.queries
         return None
     if answer != z3.sat:
         return "the solver could not tell whether the contract fixes the result"

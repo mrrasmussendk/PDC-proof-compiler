@@ -89,8 +89,13 @@ def _bindings(nodes: list[ast.stmt]) -> Iterator[str]:
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             yield n.name
             todo += n.decorator_list
-            if not isinstance(n, ast.ClassDef):
-                todo += [d for d in (*n.args.defaults, *n.args.kw_defaults) if d]
+            if isinstance(n, ast.ClassDef):
+                todo += [*n.bases, *n.keywords]
+            else:
+                a = n.args
+                todo += [d for d in (*a.defaults, *a.kw_defaults, n.returns) if d]
+                todo += [p.annotation for p in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg)
+                         if p and p.annotation]
             continue
         if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
             yield n.id
@@ -158,7 +163,15 @@ def _parse_spec_decorator(fn: Function, d: ast.Call, name: str) -> None:
         fn.open_result = " ".join(_texts(d, d.args))
 
 
+def unknown_parts(node: ast.FunctionDef) -> list[str]:
+    """Parts of a function that are not modelled, such as type parameters or whatever a later Python adds."""
+    known = {"name", "args", "body", "decorator_list", "returns", "type_comment"}
+    return [k for k, v in ast.iter_fields(node) if k not in known and v]
+
+
 def _parse_function(node: ast.FunctionDef, spec: bool = False) -> Function:
+    if parts := unknown_parts(node):
+        raise Unsupported(node, f"verified functions cannot have {', '.join(parts)}")
     a = node.args
     if a.vararg or a.kwarg or a.kwonlyargs or a.posonlyargs or a.defaults:
         raise Unsupported(node, "verified functions take plain parameters only "
@@ -259,6 +272,9 @@ def parse(source: bytes, path: str, spec: bool = False, required: frozenset[str]
         target = s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else (
             s.target if isinstance(s, ast.AnnAssign) else None)
         value = s.value if isinstance(s, (ast.Assign, ast.AnnAssign)) else None
+        if isinstance(s, ast.AnnAssign) and not (isinstance(s.annotation, ast.Name) and s.annotation.id in
+                                                 {*(set(INT_TYPES) & imported), "int", "bool", "bytes"}):
+            continue  # an annotation is code that runs on import
         if isinstance(target, ast.Name) and value is not None and counts[target.id] == 1:
             try:
                 constants[target.id] = _literal(value)
@@ -269,6 +285,8 @@ def parse(source: bytes, path: str, spec: bool = False, required: frozenset[str]
         if "*" in counts:
             errors.append(Unsupported(None, "star imports could replace verified names"))
         for name in sorted(counts):
+            if name.startswith("__") and name.endswith("__") and name not in ("__all__", "__version__", "__author__"):
+                errors.append(Unsupported(None, f"'{name}' has a special meaning to Python; do not redefine it"))
             limit = 0 if name in TRUSTED_BUILTINS else 1
             if name in functions or name in imported or name in TRUSTED_BUILTINS:
                 if counts[name] > limit:

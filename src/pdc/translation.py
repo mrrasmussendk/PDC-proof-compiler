@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import ast
 
-from .module import Module
+from .module import Module, unknown_parts
 from .prover import is_docstring, loop_marker
 from .values import INT_TYPES
 
@@ -79,6 +79,7 @@ def _expected_guards(module: Module, name: str) -> list[ast.expr]:
 def _function(module: Module, s: ast.FunctionDef, o: ast.FunctionDef) -> None:
     where = f"function {s.name}"
     fn, a = module.functions[s.name], o.args
+    _need(not unknown_parts(s) and not unknown_parts(o), where)
     _need(o.name == s.name and not o.decorator_list, where)
     _need(not (a.vararg or a.kwarg or a.kwonlyargs or a.posonlyargs or a.defaults), where)
     _need([p.arg for p in a.args] == list(fn.params), where)

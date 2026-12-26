@@ -20,7 +20,7 @@ from .diagnostics import Diagnostic, Unsupported
 from .module import BUFFERS, Function, Module, parse
 from .mutation import ambiguity, code_nodes
 from .protection import weaknesses
-from .prover import Prover, State, is_docstring
+from .prover import Prover, Report, State, is_docstring
 
 
 @dataclass
@@ -183,15 +183,19 @@ def attach(spec: Spec, rel: str, module: Module, shown: str) -> list[Diagnostic]
     return out
 
 
-def conform(spec: Spec, rel: str, module: Module, shown: str, timeout_ms: int) -> list[Diagnostic]:
+def conform(spec: Spec, rel: str, module: Module, shown: str, timeout_ms: int, proofs: list[Report]) -> list[Diagnostic]:
     """After proving: the code accepts all it must accept, and does not leak secrets."""
     out = []
     for name, required in (spec.modules[rel].functions if rel in spec.modules else {}).items():
         fn = module.functions.get(name)
         if fn is None or list(fn.params) != list(required.params):
             continue
+        proof = Report(name, fn.node.lineno)
+        proofs.append(proof)
+        if required.open_result is None:
+            ambiguity(spec.modules[rel], required, timeout_ms, proof)  # its answer was checked by load
         out += [Diagnostic(shown, fn.node.lineno, "spec", f"{name}: differs from the specification: {p}")
-                for p in weaknesses(spec.modules[rel], required, module, fn, timeout_ms)]
+                for p in weaknesses(spec.modules[rel], required, module, fn, timeout_ms, proof)]
         out += [Diagnostic(shown, line, "secret", f"{name}: {message}")
                 for line, message in sorted(leaks(module, fn, frozenset(required.secrets), set()))]
     return out

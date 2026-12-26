@@ -18,7 +18,7 @@ import z3
 
 from .diagnostics import Diagnostic, Unsupported
 from .module import Function, Module, parse
-from .prover import Prover, State
+from .prover import Names, Prover, Report, State
 from .security import Suppression, scan
 
 APPROVALS = ".pdc-approvals"
@@ -76,7 +76,9 @@ def _promise(module: Module, fn: Function) -> str:
                  [(c.args, c.result) for c in fn.cases]))
 
 
-def weaknesses(old_module: Module, old: Function, new_module: Module, new: Function, timeout_ms: int) -> list[str]:
+def weaknesses(old_module: Module, old: Function, new_module: Module, new: Function, timeout_ms: int,
+               proof: Report | None = None) -> list[str]:
+    """What new no longer promises. The obligations are added to proof, so that others can check them."""
     if list(old.params) != list(new.params):
         return [f"parameters changed from ({', '.join(old.params)}) to ({', '.join(new.params)})"]
     kept = [(c.args, c.result) for c in new.cases]
@@ -84,7 +86,10 @@ def weaknesses(old_module: Module, old: Function, new_module: Module, new: Funct
                 if repr((c.args, c.result)) not in map(repr, kept)]
 
     # Two provers because each contract reads the constants of its own module version.
-    before, after = Prover(old_module, old, timeout_ms), Prover(new_module, new, timeout_ms)
+    # They share names, or a variable of one could be mistaken for a variable of the other.
+    names = Names()
+    before = Prover(old_module, old, timeout_ms, names=names)
+    after = Prover(new_module, new, timeout_ms, names=names)
     st = State({}, [])
     try:
         shared = {k: before.fresh(st, k, t) for k, t in old.params.items()}
@@ -109,6 +114,10 @@ def weaknesses(old_module: Module, old: Function, new_module: Module, new: Funct
         problems.append(e.message)
     except z3.Z3Exception as e:
         problems.append(f"solver error: {e}")
+    if proof:
+        for p in (after, before):
+            proof.proved += p.report.proved
+            proof.queries += p.report.queries
     return problems + [f.message for p in (after, before) for f in p.report.failures]
 
 

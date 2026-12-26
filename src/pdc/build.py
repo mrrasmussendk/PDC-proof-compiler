@@ -20,12 +20,12 @@ import z3
 from . import __version__
 from .diagnostics import Diagnostic
 from .emit import emit
-from .module import Case, Module, parse
+from .module import TRUSTED_BUILTINS, Case, Module, parse
 from .mutation import Strength, strength
 from .paths import Entry, Paths, analyse, test_file
 from .protection import BaseError, compare, read_base
-from .prover import prove_module
-from .replay import proof_file, replay, solvers
+from .prover import Report, prove_module
+from .replay import proof_file, replay, solvers, spec_proof_file
 from .security import Suppression, scan, scan_file
 from .spec import Spec, attach, conform, extra_code, load
 from .translation import validate
@@ -96,6 +96,9 @@ def collect(target: Path) -> tuple[Path, list[str]]:
         for name in (*dirs, *names):
             if (here / name).is_symlink():
                 raise UsageError(f"{here / name}: symlinks are not supported")
+            if any(ord(c) < 32 or ord(c) == 127 for c in name):
+                raise UsageError(f"{here / name}: control characters in file names are not supported".encode(
+                    "unicode_escape").decode())
         files += [(here / n).relative_to(target).as_posix() for n in names if not n.startswith(".")]
     if not any(f.endswith(".py") for f in files):
         raise UsageError(f"no Python files in {target}")
@@ -153,6 +156,25 @@ def require_solvers(cross_check: bool) -> None:
         raise UsageError("--cross-check needs cvc5: pip install cvc5") from e
 
 
+def _runs(output: bytes, shown: str) -> str | None:
+    """Parsing accepts some code that Python then refuses to run."""
+    try:
+        compile(output, shown, "exec", dont_inherit=True)
+    except (SyntaxError, ValueError, RecursionError) as e:
+        return str(e)
+    return None
+
+
+def _hidden_by_submodules(rel: str, files: list[str], module: Module) -> list[str]:
+    """Importing package.name sets the global 'name' of the package, whatever was there before."""
+    if not rel.endswith("/__init__.py") and rel != "__init__.py" or not module.functions:
+        return []
+    package = rel.removesuffix("__init__.py")
+    submodules = {f.removeprefix(package).split("/")[0].split(".")[0] for f in files if f.startswith(package)}
+    used = {n.id for n in ast.walk(module.tree) if isinstance(n, ast.Name)}
+    return sorted(submodules & (used | module.functions.keys() | module.constants.keys() | TRUSTED_BUILTINS))
+
+
 def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000,
                  case_timeout_s: int = 60, cross_check: bool = False,
                  base: str | None = None, spec_path: Path | None = None) -> Result:
@@ -173,6 +195,8 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
         data = result.sources[rel] = (root / rel).read_bytes()
         if (unsafe := scan_file(rel, data)) is not None:
             result.diagnostics.append(Diagnostic(shown, 1, *unsafe))
+        if spec and rel not in spec.modules and (data or not rel.endswith("__init__.py")):
+            result.diagnostics.append(Diagnostic(shown, 1, "beyond-spec", "no specification names this file"))
         if not rel.endswith(".py"):
             result.unchecked.append(rel)
             result.outputs[rel] = data
@@ -188,6 +212,8 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
         result.diagnostics += found
         result.suppressions += suppressed
         result.diagnostics += [Diagnostic(shown, e.line or 1, "unsupported", e.message) for e in module.errors]
+        result.diagnostics += [Diagnostic(shown, 1, "unsupported", f"the submodule '{name}' would replace the global "
+                                          "of that name in this package") for name in _hidden_by_submodules(rel, files, module)]
         if spec:
             result.diagnostics += attach(spec, rel, module, shown)
         for report in prove_module(module, timeout_ms):
@@ -203,7 +229,15 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
                         Diagnostic(shown, report.line, "cross-check", f"{report.name}: {p}")
                         for p in replay(proof, report.proved, True, timeout_ms)]
         if spec:
-            result.diagnostics += conform(spec, rel, module, shown, timeout_ms)
+            compared: list[Report] = []
+            result.diagnostics += conform(spec, rel, module, shown, timeout_ms, compared)
+            for report in compared:
+                proof = spec_proof_file(rel, report)
+                result.proofs[f"{PROOFS}/{rel}/{report.name}.spec.smt2"] = proof, report.proved
+                if cross_check:
+                    result.diagnostics += [
+                        Diagnostic(shown, report.line, "cross-check", f"{report.name}, specification: {p}")
+                        for p in replay(proof, report.proved, True, timeout_ms)]
         if strict and not spec:
             result.diagnostics += [Diagnostic(shown, line, "strict", f"{what} is not verified")
                                    for line, what in extra_code(module)]
@@ -212,7 +246,7 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
         result.outputs[rel] = b""
         if not module.errors:
             output = result.outputs[rel] = emit(module, data)
-            if (problem := validate(module, data, output)) is not None:
+            if (problem := validate(module, data, output) or _runs(output, shown)) is not None:
                 result.diagnostics.append(Diagnostic(shown, 1, "translation", problem))
 
     if base is not None:

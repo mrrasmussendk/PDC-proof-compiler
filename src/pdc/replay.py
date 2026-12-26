@@ -18,6 +18,19 @@ from .prover import Report, solver_for
 _END = "(check-sat)\n(reset)\n"
 
 
+def spec_proof_file(path: str, report: Report) -> bytes:
+    lines = [f"; {path}: {report.name} compared with its specification",
+             "; The specification allows one result per input unless left open, the code accepts every input that the",
+             "; specification accepts, and what is proved of the code implies every requirement.",
+             "; Every query below must answer unsat.", ""]
+    return _file(lines, report)
+
+
+def _file(lines: list[str], report: Report) -> bytes:
+    queries = [f"; {title}\n(set-logic {logic})\n{query}{_END}" for title, logic, query in report.queries]
+    return ("\n".join(lines) + "\n" + "\n".join(queries)).encode()
+
+
 def proof_file(path: str, fn: Function, report: Report) -> bytes:
     inputs = ", ".join(f"{p}: {t}" for p, t in fn.params.items()) or "(no inputs)"
     lines = [f"; {path}: {fn.name}", f"; For all {inputs}"]
@@ -25,8 +38,7 @@ def proof_file(path: str, fn: Function, report: Report) -> bytes:
     lines += [f"; {fn.name} terminates, raises no exception, and returns a {fn.returns}"]
     lines += [f";   where {ast.unparse(x.body)}" for x in fn.ensures]
     lines += ["; Every query below must answer unsat.", ""]
-    queries = [f"; {title}\n(set-logic {logic})\n{query}{_END}" for title, logic, query in report.queries]
-    return ("\n".join(lines) + "\n" + "\n".join(queries)).encode()
+    return _file(lines, report)
 
 
 def queries(data: bytes) -> list[str]:

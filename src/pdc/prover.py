@@ -94,8 +94,16 @@ class _Stop(Exception):
     pass
 
 
+@dataclass
+class Names:
+    """What provers that exchange facts must share: symbol numbering, and the logic the facts are in."""
+    used: int = 0
+    logic: str = "QF_BV"
+
+
 class Prover:
-    def __init__(self, module: Module, fn: Function, timeout_ms: int, stop_at_first: bool = False):
+    def __init__(self, module: Module, fn: Function, timeout_ms: int, stop_at_first: bool = False,
+                 names: Names | None = None):
         self.module, self.fn, self.timeout_ms, self.stop_at_first = module, fn, timeout_ms, stop_at_first
         self.returns: list[tuple[State, Value]] = []
         self.explore: dict[int, str] | None = None  # set by paths.py: id(branch node) -> name
@@ -105,8 +113,7 @@ class Prover:
         self.assuming = 0  # >0 while evaluating something already known to hold
         self.in_contract = 0
         self.line = fn.node.lineno
-        self.names = 0
-        self.logic = "QF_BV"
+        self.names = names or Names()
 
     # -- obligations ---------------------------------------------------------
 
@@ -118,7 +125,7 @@ class Prover:
             raise _Stop
 
     def solver(self, facts: list[Any], *more: Any) -> Any:
-        solver = solver_for(self.logic)
+        solver = solver_for(self.names.logic)
         solver.set("timeout", self.timeout_ms)
         solver.add(*facts, *more)
         return solver
@@ -141,16 +148,19 @@ class Prover:
             answer = solver.check()
             if answer == z3.unsat:
                 self.report.proved += 1
-                # Exported from an unused solver: checking rewrites z3's state into a private dialect.
-                original = z3.Solver()
-                original.add(*st.facts, z3.Not(goal))
-                self.report.queries.append((f"line {self.line} [{rule}] not: {message}", self.logic, original.sexpr()))
+                self.export(f"line {self.line} [{rule}] not: {message}", *st.facts, z3.Not(goal))
             elif answer == z3.sat:
                 self.fail(rule, message + self.counterexample(self.small_example(solver), st))
             else:
                 self.fail(rule, f"{message}: undecided ({solver.reason_unknown()}); "
                                 "simplify the contract or raise --timeout")
         st.facts.append(goal)  # report each root cause once
+
+    def export(self, title: str, *assertions: Any) -> None:
+        # From an unused solver: checking rewrites z3's state into a private dialect.
+        original = z3.Solver()
+        original.add(*assertions)
+        self.report.queries.append((title, self.names.logic, original.sexpr()))
 
     @staticmethod
     def show(model: Any, v: Value) -> str:
@@ -180,8 +190,8 @@ class Prover:
     def unused(self, name: str) -> str:
         # Numbered per function rather than by z3, so that proof files are reproducible.
         # Not "a!1": z3 prints its own abbreviations that way, and they would capture ours.
-        self.names += 1
-        return f"{name}.{self.names}"
+        self.names.used += 1
+        return f"{name}.{self.names.used}"
 
     def fresh(self, st: State, name: str, type_: str) -> Value:
         if type_ == "bool":
@@ -197,7 +207,7 @@ class Prover:
 
     def use(self, logic: str) -> None:
         order = ["QF_BV", "QF_ABV", "ABV"]
-        self.logic = max(self.logic, logic, key=order.index)
+        self.names.logic = max(self.names.logic, logic, key=order.index)
 
     def literal(self, st: State, value: Literal) -> Value:
         if isinstance(value, bool):
@@ -233,8 +243,9 @@ class Prover:
     def any_index(self, start: IntV, stop: IntV) -> tuple[IntV, Any]:
         """A variable to quantify over, and the condition that it is in range(start, stop)."""
         self.use("ABV")
-        index = IntV(z3.BitVec(self.unused("index"), V.INDEX), 0, V.MAX_LEN)
-        return index, z3.And(index.expr >= 0, V.compare("<=", start, index), V.compare("<", index, stop))
+        # Wide enough for every value of the range, which need not be a buffer index.
+        index, possible = V.fresh(self.unused("index"), min(start.lo, 0), max(stop.hi, V.MAX_LEN))
+        return index, z3.And(possible, V.compare("<=", start, index), V.compare("<", index, stop))
 
     def coerce(self, st: State, v: Value, type_: str, what: str) -> Value:
         if kind(v) != (type_ if type_ in ("bool", *BUFFERS) else "integer"):

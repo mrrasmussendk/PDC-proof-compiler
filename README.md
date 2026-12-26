@@ -142,6 +142,9 @@ pdc build src -o dist --cross-check         # z3 and cvc5 must both agree (pip i
 pdc audit dist --replay --cross-check       # a third party can solve all of it again
 ```
 
+With `--spec`, `<function>.spec.smt2` also holds the proof that the requirements allow one result per input and that
+the code accepts everything the specification accepts.
+
 Replaying shows that the shipped obligations are true. To confirm that they belong to the shipped code,
 rebuild from source with the same tool versions and compare the manifest hash.
 
@@ -189,7 +192,7 @@ a change cannot approve itself, provided that people and not agents can push to 
 
 - Termination is proved, but not a time or total memory limit: a loop over a `u64` range ends, in theory. Copies and
   slices are as large as their input allows.
-- Files that are not Python are copied unchecked, except for S108 and S110. The summary lists them.
+- Without `--spec`, files that are not Python are copied unchecked, except for S108 and S110. The summary lists them. With `--spec`, any file the specification does not name fails.
 - Unverified functions are only pattern-scanned. The summary and manifest list them.
 - "Secure" is not one theorem. PDC proves the properties listed above and what your contracts say, nothing else.
 - A proof is only as good as its contract, and it trusts PDC's model of Python, the solver(s) and CPython.
@@ -202,4 +205,5 @@ a change cannot approve itself, provided that people and not agents can push to 
 ## Develop
 
 `pip install -e ".[dev]"`, then `pytest -n auto` and `mypy`. `tests/test_fuzz.py` compares the prover with CPython
-on random programs; extend it whenever you add an operator.
+on random programs; extend it whenever you add an operator. `tests/test_attacks.py` holds every program that once
+fooled the gate; add to it before fixing such a bug.
