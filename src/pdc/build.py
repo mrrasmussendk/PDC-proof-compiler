@@ -26,13 +26,12 @@ from .paths import Entry, Paths, analyse, test_file
 from .protection import BaseError, compare, read_base
 from .prover import prove_module
 from .replay import proof_file, replay, solvers
-from .security import Suppression, scan
-from .spec import Spec, attach, conform, load
+from .security import Suppression, scan, scan_file
+from .spec import Spec, attach, conform, extra_code, load
 from .translation import validate
 
 MANIFEST = "pdc-manifest.json"
 PROOFS = "pdc-proof"
-_OPAQUE = {".pyc", ".pyo", ".so", ".pyd", ".dll", ".dylib"}
 
 # Runs inside a child process against the *compiled* files.
 _CASE_RUNNER = """
@@ -69,6 +68,7 @@ class Result:
     spec: Spec | None = None
     paths: dict[str, Paths] = field(default_factory=dict)
     modules: dict[str, Module] = field(default_factory=dict)
+    unchecked: list[str] = field(default_factory=list)  # files that are not Python
     base: str | None = None  # commit whose contracts were protected
     protected: int = 0
     approved: list[str] = field(default_factory=list)
@@ -171,9 +171,10 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
     for rel in files:
         shown = (root / rel).as_posix()
         data = result.sources[rel] = (root / rel).read_bytes()
-        if Path(rel).suffix in _OPAQUE:
-            result.diagnostics.append(Diagnostic(shown, 1, "S108", "compiled binary cannot be checked"))
+        if (unsafe := scan_file(rel, data)) is not None:
+            result.diagnostics.append(Diagnostic(shown, 1, *unsafe))
         if not rel.endswith(".py"):
+            result.unchecked.append(rel)
             result.outputs[rel] = data
             continue
         try:
@@ -183,7 +184,7 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
             result.diagnostics.append(Diagnostic(shown, getattr(e, "lineno", None) or 1, "syntax", str(e)))
             continue
         modules[rel] = module
-        found, suppressed = scan(data, module.tree, shown)
+        found, suppressed = scan(data, module.tree, shown, bool(module.functions))
         result.diagnostics += found
         result.suppressions += suppressed
         result.diagnostics += [Diagnostic(shown, e.line or 1, "unsupported", e.message) for e in module.errors]
@@ -203,11 +204,11 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
                         for p in replay(proof, report.proved, True, timeout_ms)]
         if spec:
             result.diagnostics += conform(spec, rel, module, shown, timeout_ms)
+        if strict and not spec:
+            result.diagnostics += [Diagnostic(shown, line, "strict", f"{what} is not verified")
+                                   for line, what in extra_code(module)]
         if module.unverified:
             result.unverified[rel] = module.unverified
-            if strict:
-                result.diagnostics += [Diagnostic(shown, 1, "strict", f"function '{n}' is not verified")
-                                       for n in module.unverified]
         result.outputs[rel] = b""
         if not module.errors:
             output = result.outputs[rel] = emit(module, data)
@@ -333,6 +334,7 @@ def manifest(result: Result, root: Path, strict: bool, cross_check: bool = False
                   for rel, e in path_entries(result)},
         "contracts_protected_since": result.base,
         "contract_changes_approved": result.approved,
+        "files_not_checked": result.unchecked,
         "cases_passed": result.cases,
         "files": {rel: {
             "source_sha256": digest(result.sources[rel]),

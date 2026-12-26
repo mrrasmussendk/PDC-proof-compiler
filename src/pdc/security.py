@@ -7,6 +7,7 @@ import io
 import re
 import tokenize
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 from .diagnostics import Diagnostic
 
@@ -19,8 +20,15 @@ _DANGEROUS = {
               for f in ("load", "loads", "Unpickler")} | {"shelve.open"}),
     "S104": ("yaml loader can construct arbitrary objects",
              {"yaml.unsafe_load", "yaml.full_load", "yaml.unsafe_load_all", "yaml.full_load_all"}),
+    "S109": ("calls native code, which can overwrite any memory", {"ctypes", "_ctypes", "cffi"}),
     "S106": ("disables TLS certificate checks", {"ssl._create_unverified_context", "ssl.CERT_NONE"}),
 }
+# Ways for unverified code to replace what a proof in the same module relies on.
+_REBINDS = {"globals", "vars", "locals", "setattr", "delattr", "sys.modules", "__dict__"}
+_REBIND_ATTRIBUTES = {"__dict__", "__globals__", "__code__", "__defaults__", "__setattr__", "__builtins__"}
+_OPAQUE = {".pyc", ".pyo", ".so", ".pyd", ".dll", ".dylib", ".o", ".a", ".whl", ".egg", ".pyz"}
+_MAGIC = (b"\x7fELF", b"MZ", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+          b"\xca\xfe\xba\xbe", b"!<arch>\n", b"\0asm")
 _INVISIBLE = re.compile("[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069]|(?<!^)\ufeff")
 _ALLOW = re.compile(r"#\s*pdc:\s*allow\[(S\d+)\]\s*(.*)")
 
@@ -33,7 +41,17 @@ class Suppression:
     reason: str
 
 
-def scan(source: bytes, tree: ast.Module, path: str) -> tuple[list[Diagnostic], list[Suppression]]:
+def scan_file(rel: str, data: bytes) -> tuple[str, str] | None:
+    """Files that run code which PDC cannot check."""
+    name = PurePosixPath(rel).name.lower()
+    if name.endswith((".pth", ".start")) or name in ("sitecustomize.py", "usercustomize.py"):
+        return "S110", "Python can run this file by itself at startup"
+    if PurePosixPath(name).suffix in _OPAQUE or ".so." in name or data.startswith(_MAGIC):
+        return "S108", "compiled binary or archive cannot be checked"
+    return None
+
+
+def scan(source: bytes, tree: ast.Module, path: str, proved: bool = False) -> tuple[list[Diagnostic], list[Suppression]]:
     found: set[tuple[int, str, str]] = set()
     aliases: dict[str, str] = {}
     for n in ast.walk(tree):
@@ -53,6 +71,13 @@ def scan(source: bytes, tree: ast.Module, path: str) -> tuple[list[Diagnostic], 
         return ""
 
     for n in ast.walk(tree):
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            modules = [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""]
+            for root in {m.split(".")[0] for m in modules} & _DANGEROUS["S109"][1]:
+                found.add((n.lineno, "S109", f"{root} {_DANGEROUS['S109'][0]}"))
+        if proved and (isinstance(n, (ast.Name, ast.Attribute)) and qualified(n) in _REBINDS
+                       or isinstance(n, ast.Attribute) and n.attr in _REBIND_ATTRIBUTES):
+            found.add((n.lineno, "S111", f"{ast.unparse(n)} can replace what the proofs in this file rely on"))
         # Any reference counts, not only calls, so `run = eval` is caught as well.
         if isinstance(n, (ast.Name, ast.Attribute)):
             name = qualified(n)

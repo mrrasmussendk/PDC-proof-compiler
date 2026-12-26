@@ -33,6 +33,8 @@ def _show(result: Result) -> None:
     functions = [n for fs in result.verified.values() for n in fs.values()]
     print(f"{len(functions)} function(s) proved, {sum(functions)} obligations, {result.cases} case(s) passed, "
           f"{sum(map(len, result.unverified.values()))} function(s) not verified")
+    if result.unchecked:
+        print(f"{len(result.unchecked)} file(s) copied without any check: {', '.join(result.unchecked)}")
     for change in result.approved:
         print(f"approved contract change: {change}")
     if result.base:
@@ -65,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
                        ("build", "run the gate and write the compiled artifact")):
         p = commands.add_parser(name, help=text)
         p.add_argument("source", type=Path, help="file or import root")
-        p.add_argument("--strict", action="store_true", help="fail if any function is not verified")
+        p.add_argument("--strict", action="store_true", help="fail if any code is not verified")
         p.add_argument("--base", metavar="REF", help="fail if a contract is weaker than where this branch left REF")
         p.add_argument("--spec", type=Path, help="prove that the code is exactly what this specification requires")
         if name == "build":

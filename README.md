@@ -99,8 +99,8 @@ pdc build examples/good -o dist    # run the gate, then write the artifact
 pdc audit dist                     # check the artifact against its manifest
 ```
 
-Exit codes: `0` passed, `1` failed, `2` PDC could not run. `--strict` also fails on any function that
-is not verified. `--timeout` sets the solver seconds per obligation.
+Exit codes: `0` passed, `1` failed, `2` PDC could not run. `--strict` also fails on any code that
+is not verified, inside functions or not. `--timeout` sets the solver seconds per obligation.
 
 As a GitHub Action (findings appear as annotations on the diff):
 
@@ -121,10 +121,11 @@ To make it block merges, mark the job as a required status check on the branch.
 
 1. **Proofs**, for top-level functions with a contract or a `u8`…`i64` type in the signature:
    every `ensures` and `assert`; every declared width (no overflow); no division by zero or negative
-   shift; every buffer read, write and slice inside the buffer; every allocation at most 16 MiB; every callee's precondition; every loop invariant; and termination.
+   shift; every buffer read, write and slice inside the buffer; every `bytearray(n)` at most 16 MiB; every callee's precondition; every loop invariant; and termination.
 2. **Security patterns**, for all code: `eval`/`exec` (S101), shells (S102), pickle and similar (S103),
    unsafe YAML (S104), MD5/SHA-1 (S105), disabled TLS checks (S106), hidden Unicode (S107), compiled
-   binaries (S108). Allow one with `# pdc: allow[S105] reason`; it is recorded in the manifest.
+   binaries (S108), native calls through ctypes or cffi (S109), files Python runs at startup such as `.pth` (S110),
+   and `globals()`, `setattr` and similar next to proved code (S111). Allow one with `# pdc: allow[S105] reason`; it is recorded in the manifest.
 3. **Cases**: each `@case` runs against the *compiled* code, only after steps 1 and 2 pass.
 4. **Translation check**: the compiled file is parsed again and compared with the proved source by a checker
    that shares no code with the code generator. Only removed contracts and added guards may differ.
@@ -186,10 +187,13 @@ a change cannot approve itself, provided that people and not agents can push to 
 
 ## What a pass does not mean
 
+- Termination is proved, but not a time or total memory limit: a loop over a `u64` range ends, in theory. Copies and
+  slices are as large as their input allows.
+- Files that are not Python are copied unchecked, except for S108 and S110. The summary lists them.
 - Unverified functions are only pattern-scanned. The summary and manifest list them.
 - "Secure" is not one theorem. PDC proves the properties listed above and what your contracts say, nothing else.
 - A proof is only as good as its contract, and it trusts PDC's model of Python, the solver(s) and CPython.
-- PDC is not a sandbox: other code that patches a verified module at run time is not detected, and
+- PDC is not a sandbox: code that patches a verified module from outside at run time is not detected, and
   `@case` imports your module. Do not give the job secrets when it runs on untrusted pull requests.
 - `@secret` proves that secrets do not choose which Python operations run. It does not make each operation take
   the same time: CPython integers are not constant-time. For hostile timing conditions use a vetted native library.

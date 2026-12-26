@@ -98,7 +98,7 @@ def load(root: Path, files: list[str], timeout_ms: int) -> Spec:
             continue
         for problem in module.errors:
             report(problem.line, problem.message)
-        for line, what in _extra_code(module):
+        for line, what in extra_code(module):
             report(line, f"{what} does not belong in a specification")
         spec.modules[rel] = module
         for fn in module.functions.values():
@@ -113,7 +113,7 @@ def load(root: Path, files: list[str], timeout_ms: int) -> Spec:
     return spec
 
 
-def _extra_code(module: Module) -> list[tuple[int, str]]:
+def extra_code(module: Module) -> list[tuple[int, str]]:
     """Module-level statements that are not part of what is proved."""
     out = []
     for s in module.tree.body:
@@ -148,7 +148,7 @@ class _Inline(ast.NodeTransformer):
 
 def attach(spec: Spec, rel: str, module: Module, shown: str) -> list[Diagnostic]:
     """Add the specification of one file to its code, before proving. Reports what is missing or extra."""
-    out = [Diagnostic(shown, line, "beyond-spec", f"{what} cannot be proved") for line, what in _extra_code(module)]
+    out = [Diagnostic(shown, line, "beyond-spec", f"{what} cannot be proved") for line, what in extra_code(module)]
     wanted = spec.modules[rel].functions if rel in spec.modules else {}
     for name, required in wanted.items():
         fn = module.functions.get(name)

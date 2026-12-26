@@ -125,7 +125,32 @@ def test_suppression_needs_a_reason_and_is_recorded(tmp_path):
     assert result.ok and result.suppressions[0].reason == "constant input"
 
 
+@pytest.mark.parametrize("name, data, rule", [
+    ("evil.pth", b"import os", "S110"), ("sitecustomize.py", b"", "S110"),
+    ("libx.so.1", b"", "S108"), ("innocent.txt", b"\x7fELF\2", "S108"),
+])
+def test_files_that_run_unchecked_code(tmp_path, name, data, rule):
+    (tmp_path / "ok.py").write_text("")
+    (tmp_path / name).write_bytes(data)
+    assert rules(compile_tree(tmp_path)) == {rule}
+
+
+@pytest.mark.parametrize("poke", [
+    "globals()['LIMIT'] = 9", "import sys\n    setattr(sys.modules[__name__], 'LIMIT', 9)",
+    "f.__globals__['LIMIT'] = 9", "f.__code__ = poke.__code__", "import builtins\n    vars(builtins)['min'] = max",
+])
+def test_code_beside_a_proof_cannot_replace_it(tmp_path, poke):
+    code = f"LIMIT = 5\n@ensures(lambda result: result == 5)\ndef f(x: u8) -> u8:\n    return LIMIT\ndef poke():\n    {poke}\n"
+    assert rules(gate(tmp_path, code)) == {"S111"}
+    assert gate(tmp_path, f"def poke():\n    {poke}\n").ok  # nothing proved here, nothing to protect
+
+
+def test_native_calls(tmp_path):
+    assert rules(gate(tmp_path, "from ctypes import memmove\n")) == {"S109"}
+
+
 def test_strict(tmp_path):
+    assert rules(gate(tmp_path, "g = lambda: 1\n", strict=True)) == {"strict"}
     assert gate(tmp_path, "def f():\n    pass\n").ok
     assert rules(gate(tmp_path, "def f():\n    pass\n", strict=True)) == {"strict"}
 
