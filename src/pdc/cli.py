@@ -9,8 +9,9 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .build import Result, UsageError, audit, compile_tree, load_spec, measure_strength, publish, requirements
+from .build import Result, UsageError, audit, compile_tree, load_spec, measure_strength, path_entries, publish, required_tests, requirements
 from .diagnostics import Diagnostic
+from .paths import explain
 
 
 def _escape(text: str, prop: bool = False) -> str:
@@ -42,6 +43,9 @@ def _show_requirements(result: Result) -> None:
     for id_, r in requirements(result).items():
         print(f"proved {id_}: {r['text']}\n       {r['property']}\n       {r['function']}, {r['result']}"
               + (f", secret: {', '.join(r['secrets'])}" if isinstance(r["secrets"], list) and r["secrets"] else ""))
+    for rel, entry in path_entries(result):
+        print(f"{rel}:{entry.name}: {len(entry.tests)} path(s), each run once"
+              + (", proved that there are no others" if entry.complete else ""))
     if result.spec:
         print(f"specification sha256:{result.spec.sha256}")
 
@@ -70,11 +74,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("artifact", type=Path)
     p_spec = commands.add_parser("spec", help="check a specification before anyone implements it")
     p_spec.add_argument("source", type=Path, help="specification file or folder")
+    t = commands.add_parser("paths", help="list every path through the system and write the tests they require")
+    t.add_argument("source", type=Path, help="file or import root")
+    t.add_argument("--spec", type=Path, required=True, help="specification of the source")
+    t.add_argument("-o", "--output", type=Path, help="pytest file to write")
     m = commands.add_parser("mutate", help="find contracts too weak to notice a bug")
     m.add_argument("source", type=Path, help="file or import root")
     p.add_argument("--replay", action="store_true", help="solve every shipped proof obligation again")
     for name, p in commands.choices.items():
-        if name not in ("mutate", "spec"):
+        if name not in ("mutate", "spec", "paths"):
             p.add_argument("--cross-check", action="store_true", help="every obligation must also hold in cvc5")
         p.add_argument("--timeout", type=_positive, default=10, help="solver seconds per obligation (default 10)")
     args = parser.parse_args(argv)
@@ -95,11 +103,32 @@ def main(argv: list[str] | None = None) -> int:
                     for r in fn.requirements:
                         print(f"{r.id}: {r.text}\n    {ast.unparse(r.property.body)}")
                     for c in fn.cases:
-                        print(f"    example: {fn.name}({', '.join(map(str, c.args))}) = {c.result}")
+                        print(f"    example: {fn.name}({', '.join(map(repr, c.args))}) = {c.result!r}")
                     if fn.open_result:
                         print(f"    {fn.name}: more than one result is accepted: {fn.open_result}")
             print("SPECIFICATION HAS GAPS" if spec.problems else f"SPECIFICATION OK  sha256:{spec.sha256}")
             return 1 if spec.problems else 0
+        if args.command == "paths":
+            result = compile_tree(args.source, timeout_ms=timeout_ms, spec_path=args.spec)
+            _print(result.diagnostics)
+            for rel, entry in path_entries(result):
+                print(f"{rel}:{entry.name}" + (" (no other paths exist)" if entry.complete else ""))
+                for number, test in enumerate(entry.tests, 1):
+                    origin = "specification or code" if test.line else "added by PDC"
+                    print(f"  {number}. {explain(result.modules[rel], test.path)}\n"
+                          f"     {entry.name}({', '.join(map(repr, test.args))}) == {test.result!r}  [{origin}]")
+                if entry.unneeded:
+                    print(f"  {len(entry.unneeded)} further example(s) repeat one of these paths")
+            if not result.ok:
+                print("GATE FAILED, no tests written")
+                return 1
+            if args.output:
+                first = args.output.read_text().splitlines()[:1] if args.output.exists() else []
+                if first and "Written by `pdc paths`" not in first[0]:
+                    raise UsageError(f"{args.output} was not written by pdc; refusing to replace it")
+                args.output.write_text(required_tests(result))
+                print(f"wrote {args.output}")
+            return 0
         if args.command == "mutate":
             problems_found, measured = measure_strength(args.source, timeout_ms)
             _print(problems_found)

@@ -38,7 +38,7 @@ def test_example_passes_and_is_traceable(tmp_path):
     args = ["build", str(AGENT / "src"), "--spec", str(AGENT / "spec"), "-o", str(out), "--cross-check"]
     assert main(args) == 0
     found = json.loads((out / "pdc-manifest.json").read_text())["requirements"]
-    assert set(found) == {"ACCESS-1", "ACCESS-2", "ACCESS-3", "TAG-1"}
+    assert set(found) == {"ACCESS-1", "ACCESS-2", "ACCESS-3", "TAG-1", "HB-1", "HB-2", "HB-3"}
     assert "ACCESS-1" in (out / found["ACCESS-1"]["proof"]).read_text()
 
 
@@ -93,12 +93,12 @@ def test_bad_implementations_fail(gate, rule, text, before, after):
 @pytest.mark.parametrize("before, after", [
     (TAG, "    return expected == given\n"),
     (GRANT, "    granted = _both(role, requested)\n"),
-    ("def grant(", "@case(0, 0, True, result=0)\n@ensures(lambda result, role: result <= role)\ndef grant("),
+    ("def grant(", "@ensures(lambda result, role: result <= role)\ndef grant("),
     # Branching on something public is fine.
     (TAG, "    if given == 0:\n        return expected == 0\n    return expected ^ given == 0\n"),
 ])
 def test_other_correct_implementations_pass(gate, before, after):
-    code = CODE.replace(before, after).replace("import u8, u64", "import case, ensures, u8, u64")
+    code = CODE.replace(before, after).replace("import u8, u64", "import ensures, u8, u64")
     if "_both" in after:
         code += ("\n\n@ensures(lambda result, a, b: result == a & b)\n"
                  "def _both(a: u8, b: u8) -> u8:\n    return ~(~a | ~b)\n")

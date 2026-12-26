@@ -8,7 +8,7 @@ precisely what CPython computes. Fitting a u32 is then something to *prove*.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 import z3
@@ -182,3 +182,48 @@ def modulo(a: IntV, b: IntV) -> IntV:
         hi = min(hi, a.hi)
     unsigned = a.lo >= 0 and b.lo >= 0
     return _make(lo, hi, lambda w: z3.URem(a.at(w), b.at(w)) if unsigned else a.at(w) % b.at(w), a, b)
+
+
+# -- byte buffers ------------------------------------------------------------
+
+INDEX = 64
+MAX_LEN = (1 << (INDEX - 1)) - 1  # CPython's own limit, sys.maxsize
+
+
+@dataclass(frozen=True)
+class BytesV:
+    """A buffer of any length: `length` bytes of `array`, starting at `offset`.
+
+    Like every value here it never changes; writing makes a new one. Slices are views,
+    so they cost the solver nothing.
+    """
+
+    array: Any
+    offset: IntV
+    length: IntV
+    mutable: bool = False  # a bytearray
+
+    def position(self, index: IntV) -> Any:
+        """Requires 0 <= index <= length."""
+        at = index.at(INDEX) if index.width <= INDEX else narrow(index, 0, MAX_LEN).at(INDEX)
+        return at if self.offset.lo == self.offset.hi == 0 else self.offset.at(INDEX) + at
+
+    def read(self, index: IntV) -> IntV:
+        return IntV(z3.ZeroExt(1, z3.Select(self.array, self.position(index))), 0, 255)
+
+    def write(self, index: IntV, value: IntV) -> BytesV:
+        """Requires 0 <= value <= 255."""
+        return replace(self, array=z3.Store(self.array, self.position(index), value.at(8)))
+
+    def slice(self, start: IntV, stop: IntV) -> BytesV:
+        """Requires 0 <= start <= stop <= length."""
+        return replace(self, offset=narrow(add(self.offset, start), 0, MAX_LEN),
+                       length=narrow(sub(stop, start), 0, MAX_LEN))
+
+
+def buffer(name: str) -> Any:
+    return z3.Array(name, z3.BitVecSort(INDEX), z3.BitVecSort(8))
+
+
+def zeros(length: IntV, mutable: bool) -> BytesV:
+    return BytesV(z3.K(z3.BitVecSort(INDEX), z3.BitVecVal(0, 8)), const(0), length, mutable)

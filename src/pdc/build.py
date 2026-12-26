@@ -20,13 +20,14 @@ import z3
 from . import __version__
 from .diagnostics import Diagnostic
 from .emit import emit
-from .module import Module, parse
+from .module import Case, Module, parse
 from .mutation import Strength, strength
+from .paths import Entry, Paths, analyse, test_file
 from .protection import BaseError, compare, read_base
 from .prover import prove_module
-from .spec import Spec, attach, conform, load
 from .replay import proof_file, replay, solvers
 from .security import Suppression, scan
+from .spec import Spec, attach, conform, load
 from .translation import validate
 
 MANIFEST = "pdc-manifest.json"
@@ -35,12 +36,12 @@ _OPAQUE = {".pyc", ".pyo", ".so", ".pyd", ".dll", ".dylib"}
 
 # Runs inside a child process against the *compiled* files.
 _CASE_RUNNER = """
-import importlib, json, sys
+import ast, importlib, json, sys
 root, module, spec, out = sys.argv[1:]
 sys.path.insert(0, root)
 mod = importlib.import_module(module)
 failures = []
-for name, line, args, want in json.loads(spec):
+for name, line, args, want in ast.literal_eval(spec):
     try:
         got = getattr(mod, name)(*args)
         if type(got) is not type(want) or got != want:
@@ -66,6 +67,8 @@ class Result:
     outputs: dict[str, bytes] = field(default_factory=dict)
     sources: dict[str, bytes] = field(default_factory=dict)
     spec: Spec | None = None
+    paths: dict[str, Paths] = field(default_factory=dict)
+    modules: dict[str, Module] = field(default_factory=dict)
     base: str | None = None  # commit whose contracts were protected
     protected: int = 0
     approved: list[str] = field(default_factory=list)
@@ -113,7 +116,7 @@ def run_cases(root: Path, rel: str, module: Module, shown: str, timeout_s: int) 
         out = Path(tmp) / "result.json"
         try:
             done = subprocess.run(
-                [sys.executable, "-B", "-c", _CASE_RUNNER, str(root), ".".join(parts), json.dumps(spec), str(out)],
+                [sys.executable, "-B", "-c", _CASE_RUNNER, str(root), ".".join(parts), repr(spec), str(out)],
                 cwd=tmp, capture_output=True, text=True, timeout=timeout_s)
         except subprocess.TimeoutExpired:
             return 0, [Diagnostic(shown, first, "case", f"cases did not finish in {timeout_s} s")]
@@ -174,7 +177,8 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
             result.outputs[rel] = data
             continue
         try:
-            module = parse(data, shown)
+            wanted = spec.modules[rel].functions if spec and rel in spec.modules else {}
+            module = parse(data, shown, required=frozenset(wanted))
         except (SyntaxError, ValueError, RecursionError) as e:
             result.diagnostics.append(Diagnostic(shown, getattr(e, "lineno", None) or 1, "syntax", str(e)))
             continue
@@ -226,11 +230,30 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
             before, modules, allowed, {rel: path for path, rel in shown_as.items()}, root, timeout_ms)
         result.diagnostics += weaker
 
+    result.modules = modules
+    if spec and result.ok:
+        for rel, module in modules.items():
+            entries = list(spec.modules[rel].functions) if rel in spec.modules else []
+            paths = result.paths[rel] = analyse(module, entries)
+            shown = (root / rel).as_posix()
+            result.diagnostics += [Diagnostic(shown, line, "dead-code", m) for line, m in paths.dead]
+            result.diagnostics += [Diagnostic(shown, line, "untested-path", m) for line, m in paths.unresolved]
+            for entry in paths.entries:
+                own = {id(c) for c in module.functions[entry.name].cases} - {
+                    id(c) for c in spec.modules[rel].functions[entry.name].cases}
+                result.diagnostics += [
+                    Diagnostic(shown, c.line, "unneeded-test", f"{entry.name}: this @case takes a path that already "
+                               "has a test") for c in entry.unneeded if id(c) in own]
+
     # Code runs only after everything has been proved and scanned.
     if result.ok:
         with tempfile.TemporaryDirectory() as tmp:
             write(result.outputs, Path(tmp))
             for rel, module in modules.items():
+                if rel in result.paths:  # one test per path, also against the compiled code
+                    for entry in result.paths[rel].entries:
+                        fn = module.functions[entry.name]
+                        fn.cases += [Case(fn.node.lineno, t.args, t.result) for t in entry.tests if t.line is None]
                 passed, failures = run_cases(Path(tmp), rel, module, (root / rel).as_posix(), case_timeout_s)
                 result.cases += passed
                 result.diagnostics += failures
@@ -280,6 +303,21 @@ def requirements(result: Result) -> dict[str, dict[str, object]]:
         for fn in module.functions.values() for r in fn.requirements}
 
 
+def dotted(rel: str) -> str:
+    parts = list(Path(rel).with_suffix("").parts)
+    return ".".join(parts[:-1] if parts[-1] == "__init__" and len(parts) > 1 else parts)
+
+
+def required_tests(result: Result) -> str:
+    ids = {(dotted(rel), fn.name): ", ".join(r.id for r in fn.requirements)
+           for rel, module in (result.spec.modules if result.spec else {}).items() for fn in module.functions.values()}
+    return test_file({dotted(rel): (result.modules[rel], p) for rel, p in result.paths.items() if p.entries}, ids)
+
+
+def path_entries(result: Result) -> list[tuple[str, Entry]]:
+    return [(rel, entry) for rel, p in result.paths.items() for entry in p.entries]
+
+
 def manifest(result: Result, root: Path, strict: bool, cross_check: bool = False) -> bytes:
     """Deliberately has no timestamps or absolute paths: same input, same bytes."""
     prefix = root.as_posix() + "/"
@@ -291,6 +329,8 @@ def manifest(result: Result, root: Path, strict: bool, cross_check: bool = False
         "cross_checked_with": f"cvc5 {version('cvc5')}" if cross_check else None,
         "spec_sha256": result.spec.sha256 if result.spec else None,
         "requirements": requirements(result),
+        "paths": {f"{rel}:{e.name}": {"tested": len(e.tests), "proved_complete": e.complete}
+                  for rel, e in path_entries(result)},
         "contracts_protected_since": result.base,
         "contract_changes_approved": result.approved,
         "cases_passed": result.cases,

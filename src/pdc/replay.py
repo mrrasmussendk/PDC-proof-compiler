@@ -7,12 +7,13 @@ input at all can violate the goal.
 from __future__ import annotations
 
 import ast
+import re
 from typing import Callable
 
 import z3
 
 from .module import Function
-from .prover import Report
+from .prover import Report, solver_for
 
 _END = "(check-sat)\n(reset)\n"
 
@@ -24,7 +25,7 @@ def proof_file(path: str, fn: Function, report: Report) -> bytes:
     lines += [f"; {fn.name} terminates, raises no exception, and returns a {fn.returns}"]
     lines += [f";   where {ast.unparse(x.body)}" for x in fn.ensures]
     lines += ["; Every query below must answer unsat.", ""]
-    queries = [f"; {title}\n(set-logic QF_BV)\n{query}{_END}" for title, query in report.queries]
+    queries = [f"; {title}\n(set-logic {logic})\n{query}{_END}" for title, logic, query in report.queries]
     return ("\n".join(lines) + "\n" + "\n".join(queries)).encode()
 
 
@@ -36,7 +37,8 @@ def queries(data: bytes) -> list[str]:
 
 
 def ask_z3(query: str, timeout_ms: int) -> str:
-    solver = z3.SolverFor("QF_BV")
+    logic = re.search(r"^\(set-logic (QF_BV|QF_ABV|ABV)\)$", query, re.MULTILINE)
+    solver = solver_for(logic[1] if logic else "ABV")
     solver.set("timeout", timeout_ms)
     try:
         solver.from_string(query)
@@ -52,7 +54,7 @@ def ask_cvc5(query: str, timeout_ms: int) -> str:
     for options, limit in (({}, min(timeout_ms, 1000)), ({"solve-bv-as-int": "sum"}, timeout_ms),
                            ({}, timeout_ms)):
         answer = _run_cvc5(query, limit, options)
-        if answer in ("sat", "unsat") or answer.startswith("error"):
+        if answer in ("sat", "unsat"):
             break
     return answer
 
@@ -63,6 +65,8 @@ def _run_cvc5(query: str, timeout_ms: int, options: dict[str, str]) -> str:
     manager = cvc5.TermManager()
     solver, symbols = cvc5.Solver(manager), cvc5.SymbolManager(manager)
     solver.setOption("tlimit-per", str(timeout_ms))
+    if "(set-logic QF_BV)" not in query:
+        solver.setOption("arrays-exp", "true")  # allows zero-filled buffers
     for key, value in options.items():
         solver.setOption(key, value)
     parser = cvc5.InputParser(solver, symbols)

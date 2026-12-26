@@ -36,7 +36,8 @@ The spec and the code are separate. People own the spec; it has numbered require
 def grant(role: u8, requested: u8, confirmed: bool) -> u8: ...
 ```
 
-The agent writes ordinary typed Python in a file with the same name, without contracts. Then:
+The agent writes ordinary typed Python in a file with the same name, without contracts (loops may need an
+`invariant`). Then:
 
 ```sh
 pdc spec spec                                      # 1. is the spec itself complete? people review and merge it
@@ -50,8 +51,31 @@ pdc check src --spec spec --base origin/main       # 2. does the agent's code do
 | A requirement does not hold for even one input | It is proved for all inputs, and a failing one is shown |
 | The code rejects an input the spec allows | Requirements cannot be dodged with an exception |
 | There is code that no requirement needs, or that cannot be proved | Extra behaviour is unreviewed behaviour |
-| A `@secret` decides a branch, loop, shift amount or division | Which operations run would reveal it |
+| A read, write or slice can leave its buffer | That is Heartbleed; see `examples/agent/spec/heartbeat.py` |
+| A `@secret` decides a branch, loop, buffer index, shift amount or division | Which operations run would reveal it |
 | The change also edits the spec (with `--base`) | An implementer cannot move the goalposts |
+
+### Every path, and only the tests it needs
+
+With `--spec` the gate also follows every path from each required function through the functions it calls:
+
+```
+$ pdc paths src --spec spec -o tests/test_required.py
+heartbeat.py:respond (no other paths exist)
+  1. line 9: too short or other type is false; line 12: size > len(request) is false; loop is entered
+     respond(b'\x01\x00\x02hi') == b'\x02\x00\x02hi'  [specification or code]
+  4. ... loop is skipped
+     respond(b'\x01\x00\x00\x00') == b'\x02\x00\x00'  [added by PDC]
+```
+
+- Each path gets exactly one unit test. PDC takes it from the examples or finds an input itself, runs it, and runs
+  it again on the compiled code. `-o` writes those tests, and only those, as a pytest file.
+- A branch that no input can reach fails as `dead-code`. A `@case` in the code that repeats a tested path fails as
+  `unneeded-test`; examples in the spec belong to people and are only counted.
+- A branch for which no input is found fails as `untested-path`.
+
+A path is the set of branch directions a call takes; loops count as skipped or entered. `a or b` is one condition.
+The tests document and double-check the behaviour. That it is right for *all* inputs comes from the proof.
 
 Together, for a spec without `@open_result`, this means the code returns exactly the specified result for every
 allowed input: no input exists on which it does something else. The manifest lists each requirement with its
@@ -59,6 +83,12 @@ formula, the function, the proof file and the hash of the spec. See `examples/ag
 
 What stays with people is whether the formulas say what you want. No tool can prove that; the plain text, the
 formulas and the examples are printed together by `pdc spec` so that a person can judge it.
+
+## PDC and C-Lean
+
+PDC answers "is it proved secure and exactly what was asked?". Code quality, such as size, complexity, duplication,
+architecture and naming, is the job of [C-Lean](https://github.com/mrrasmussendk/C-lean). Run both as separate
+required checks; PDC has no style rules on purpose.
 
 ## Use
 
@@ -91,7 +121,7 @@ To make it block merges, mark the job as a required status check on the branch.
 
 1. **Proofs**, for top-level functions with a contract or a `u8`…`i64` type in the signature:
    every `ensures` and `assert`; every declared width (no overflow); no division by zero or negative
-   shift; every callee's precondition; every loop invariant; and termination.
+   shift; every buffer read, write and slice inside the buffer; every allocation at most 16 MiB; every callee's precondition; every loop invariant; and termination.
 2. **Security patterns**, for all code: `eval`/`exec` (S101), shells (S102), pickle and similar (S103),
    unsafe YAML (S104), MD5/SHA-1 (S105), disabled TLS checks (S106), hidden Unicode (S107), compiled
    binaries (S108). Allow one with `# pdc: allow[S105] reason`; it is recorded in the manifest.
@@ -144,8 +174,11 @@ a change cannot approve itself, provided that people and not agents can push to 
 
 - Integers are exact, as in Python. `a + b` never wraps; it must *fit* where you store or return it.
   For wrapping arithmetic, mask it: `(a + b) & 0xFFFFFFFF`.
+- Buffers: `bytes` parameters of any length, and local `bytearray(n)`. Use `len(b)`, `b[i]`, `b[i:j]`, `out[i] = x`,
+  `bytes(out)`. A negative index or a slice past the end is an error here, although Python accepts both silently.
+  In contracts and invariants, `all(out[k] == data[k] for k in range(i))` speaks about whole buffers.
 - Supported: `bool` and fixed-width integers, `if`, `while`, `for i in range(...)`, assignment, `assert`,
-  `return`, integer and bit operators, `abs`/`min`/`max`/`int`, module constants, and calls to other
+  `return`, integer and bit operators, `abs`/`min`/`max`/`int`/`len`, module constants, and calls to other
   verified functions in the same module. Anything else in a verified function fails the gate.
 - Variables changed in a loop need a declared type: `total: u32 = 0`.
 - Put `invariant(...)` first in a loop body. It must hold before every iteration and at exit, where a `for`

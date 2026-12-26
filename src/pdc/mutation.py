@@ -13,10 +13,8 @@ from typing import Any, Callable, Iterator
 
 import z3
 
-from . import values as V
 from .module import Function, Module
 from .prover import Prover, State, is_docstring, loop_marker
-from .values import IntV
 
 _OPERATORS: dict[type[ast.AST], type[ast.AST]] = {
     ast.Add: ast.Sub, ast.Sub: ast.Add, ast.Mult: ast.Add, ast.FloorDiv: ast.Mult, ast.Mod: ast.FloorDiv,
@@ -94,10 +92,6 @@ def mutants(fn: Function) -> Iterator[tuple[int, str, Function]]:
                    f"'{ast.unparse(node)}' became '{ast.unparse(target)}'", replace(fn, node=changed))
 
 
-def _differ(a: Any, b: Any) -> Any:
-    return V.compare("!=", a, b) if isinstance(a, IntV) else a != b
-
-
 def ambiguity(module: Module, fn: Function, timeout_ms: int) -> str | None:
     """None when the contract allows only one result per input, else an example of two."""
     p = Prover(module, fn, timeout_ms)
@@ -109,14 +103,15 @@ def ambiguity(module: Module, fn: Function, timeout_ms: int) -> str | None:
     for r in results:
         for lam in fn.ensures:
             st.facts.append(p.contract(st, lam, {**p.entry, "result": r}, assume=True))
-    solver = p.solver(st.facts, _differ(*results))
+    solver = p.solver(st.facts, z3.Not(p.equal(*results)))
     answer = solver.check()
     if answer == z3.unsat:
         return None
     if answer != z3.sat:
         return "the solver could not tell whether the contract fixes the result"
-    first, second = (p.show(solver.model(), r) for r in results)
-    return f"for {p.inputs(solver.model())} the contract allows both {first} and {second}"
+    model = p.small_example(solver)
+    first, second = (p.show(model, r) for r in results)
+    return f"for {p.inputs(model)} the contract allows both {first} and {second}"
 
 
 def _difference(before: Prover, after: Prover) -> str | None:
@@ -129,10 +124,10 @@ def _difference(before: Prover, after: Prover) -> str | None:
     for st1, r1 in before.returns:
         for st2, r2 in after.returns:
             # Without loops and calls the only symbols are the parameters, named alike in both.
-            solver = before.solver([*st1.facts, *st2.facts], _differ(r1, r2))
+            solver = before.solver([*st1.facts, *st2.facts], z3.Not(before.equal(r1, r2)))
             answer = solver.check()
             if answer == z3.sat:
-                m = solver.model()
+                m = before.small_example(solver)
                 return (f"for {before.inputs(m)} it returns {before.show(m, r2)} instead of "
                         f"{before.show(m, r1)}, and the contract accepts both")
             if answer != z3.unsat:

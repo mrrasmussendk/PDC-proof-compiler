@@ -16,9 +16,8 @@ from pathlib import Path
 
 import z3
 
-from . import values as V
 from .diagnostics import Diagnostic, Unsupported
-from .module import Function, Module, parse
+from .module import BUFFERS, Function, Module, parse
 from .mutation import ambiguity, code_nodes
 from .protection import weaknesses
 from .prover import Prover, State, is_docstring
@@ -37,10 +36,6 @@ class Spec:
         return hashlib.sha256("".join(parts).encode()).hexdigest()
 
 
-def _value(v: int | bool) -> object:
-    return z3.BoolVal(v) if isinstance(v, bool) else V.const(v)
-
-
 def _check_cases(module: Module, fn: Function, timeout_ms: int) -> list[tuple[int, str]]:
     """The examples a person can check by hand must agree with the formulas."""
     out = []
@@ -49,10 +44,10 @@ def _check_cases(module: Module, fn: Function, timeout_ms: int) -> list[tuple[in
         p.line = c.line
         st = State({}, [])
         try:
-            env = {k: p.coerce(st, _value(v), fn.params[k], f"case argument '{k}'") for k, v in zip(fn.params, c.args)}
+            env = {k: p.coerce(st, p.literal(st, v), fn.params[k], f"case argument '{k}'") for k, v in zip(fn.params, c.args)}
             for lam in fn.requires:
                 p.prove(st, p.contract(st, lam, env), "spec", f"case breaks requires {ast.unparse(lam.body)}")
-            env["result"] = p.coerce(st, _value(c.result), fn.returns, "case result")
+            env["result"] = p.coerce(st, p.literal(st, c.result), fn.returns, "case result")
             for r in fn.requirements:
                 p.prove(st, p.contract(st, r.property, env), "spec", f"case contradicts {r.id}")
         except Unsupported as e:
@@ -138,11 +133,12 @@ def _extra_code(module: Module) -> list[tuple[int, str]]:
 class _Inline(ast.NodeTransformer):
     """The specification's own constants, so that the code cannot redefine them."""
 
-    def __init__(self, module: Module):
+    def __init__(self, module: Module, lam: ast.Lambda):
         self.constants = module.constants
+        self.bound = {n.id for n in ast.walk(lam) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
-        if node.id not in self.constants:
+        if node.id not in self.constants or node.id in self.bound:
             return node
         literal = ast.parse(repr(self.constants[node.id]), mode="eval").body
         for n in ast.walk(literal):
@@ -165,10 +161,10 @@ def attach(spec: Spec, rel: str, module: Module, shown: str) -> list[Diagnostic]
                                   f"{ids}: {name} must take ({', '.join(required.params)})"))
             continue
         for r in required.requirements:
-            lam = _Inline(spec.modules[rel]).visit(copy.deepcopy(r.property))
+            lam = _Inline(spec.modules[rel], r.property).visit(copy.deepcopy(r.property))
             lam.pdc_label = f"requirement {r.id} ({r.text})"
             fn.ensures.append(lam)
-        fn.cases += required.cases
+        fn.cases = [*required.cases, *fn.cases]  # first, so that a repeat counts against the code
 
     calls = {name: {n.func.id for n in ast.walk(fn.node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
              & module.functions.keys() for name, fn in module.functions.items()}
@@ -210,17 +206,51 @@ def leaks(module: Module, fn: Function, secrets: frozenset[str],
     tainted = set(secrets)
 
     def is_secret(*nodes: ast.AST | None) -> bool:
-        return any(isinstance(n, ast.Name) and n.id in tainted for x in nodes if x for n in ast.walk(x))
+        """The length of a secret buffer counts as public, its content does not."""
+        todo = [x for x in nodes if x]
+        while todo:
+            n = todo.pop()
+            if isinstance(n, ast.Name) and n.id in tainted:
+                return True
+            if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "len"
+                    and len(n.args) == 1 and isinstance(n.args[0], ast.Name)):
+                todo += ast.iter_child_nodes(n)
+        return False
+
+    def targets(t: ast.AST) -> set[str]:
+        if isinstance(t, ast.Subscript):
+            return targets(t.value)
+        return {n.id for n in ast.walk(t) if isinstance(n, ast.Name)}
+
+    def is_buffer(e: ast.AST) -> bool:
+        return (isinstance(e, ast.Name) and e.id in buffers or isinstance(e, ast.IfExp) and is_buffer(e.body)
+                or isinstance(e, ast.Subscript) and isinstance(e.slice, ast.Slice)
+                or isinstance(e, ast.Constant) and isinstance(e.value, bytes)
+                or isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and (
+                    e.func.id in BUFFERS or e.func.id in module.functions
+                    and module.functions[e.func.id].returns == "bytes"))
 
     nodes = list(code_nodes(fn.node))
+    buffers = {p for p, t in fn.params.items() if t == "bytes"}
+    buffers |= {name for name, value in module.constants.items() if isinstance(value, bytes)}
+    for _ in nodes:
+        found = {x for n in nodes if isinstance(n, ast.Assign) and is_buffer(n.value) for t in n.targets
+                 for x in targets(t)}
+        found |= {n.target.id for n in nodes if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)
+                  and isinstance(n.annotation, ast.Name) and n.annotation.id in BUFFERS}
+        found |= {x for n in nodes if isinstance(n, ast.Assign) and isinstance(n.value, ast.Tuple)
+                  and any(map(is_buffer, n.value.elts)) for t in n.targets for x in targets(t)}
+        if found <= buffers:
+            break
+        buffers |= found
     size = -1
     while size != len(tainted):
         size = len(tainted)
         for n in nodes:
             if isinstance(n, ast.Assign) and is_secret(n.value):
-                tainted |= {t.id for x in n.targets for t in ast.walk(x) if isinstance(t, ast.Name)}
-            elif isinstance(n, (ast.AnnAssign, ast.AugAssign)) and is_secret(n.value) and isinstance(n.target, ast.Name):
-                tainted.add(n.target.id)
+                tainted |= {name for x in n.targets for name in targets(x)}
+            elif isinstance(n, (ast.AnnAssign, ast.AugAssign)) and is_secret(n.value):
+                tainted |= targets(n.target)
 
     out: set[tuple[int, str]] = set()
     guards = [n for lam in fn.requires for n in ast.walk(lam.body)]
@@ -234,6 +264,12 @@ def leaks(module: Module, fn: Function, secrets: frozenset[str],
             what = "'and'/'or' skips work depending on a secret; use & or |"
         elif isinstance(n, ast.Compare) and len(n.ops) > 1 and is_secret(n):
             what = "a chained comparison skips work depending on a secret"
+        elif isinstance(n, ast.Compare) and is_secret(n) and any(map(is_buffer, (n.left, *n.comparators))):
+            what = "comparing buffers stops at the first difference; combine all bytes with ^ and | instead"
+        elif isinstance(n, ast.Subscript) and is_secret(n.slice):
+            what = "a secret chooses which memory is touched"
+        elif isinstance(n, ast.GeneratorExp) and is_secret(n):
+            what = "all(...) stops early depending on a secret"
         elif isinstance(n, (ast.BinOp, ast.AugAssign)):
             left, right = (n.left, n.right) if isinstance(n, ast.BinOp) else (n.target, n.value)
             if isinstance(n.op, (ast.FloorDiv, ast.Mod)) and is_secret(left, right):
@@ -241,8 +277,8 @@ def leaks(module: Module, fn: Function, secrets: frozenset[str],
             elif isinstance(n.op, (ast.LShift, ast.RShift)) and is_secret(right):
                 what = "a shift amount depends on a secret"
         elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and is_secret(*n.args, *n.keywords):
-            if n.func.id in ("min", "max", "abs"):
-                what = f"{n.func.id}() branches on a secret"
+            if n.func.id in ("min", "max", "abs", "bytes", "bytearray") and not all(map(is_buffer, n.args)):
+                what = f"the work of {n.func.id}() depends on a secret"
             elif (callee := module.functions.get(n.func.id)) is not None:
                 given = [*zip(callee.params, n.args), *((k.arg, k.value) for k in n.keywords)]
                 passed = frozenset(name for name, value in given if name and is_secret(value))

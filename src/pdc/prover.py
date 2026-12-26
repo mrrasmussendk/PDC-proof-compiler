@@ -7,17 +7,18 @@ callee's contract. Anything not modelled raises Unsupported, which fails the gat
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 import z3
 
 from . import values as V
 from .diagnostics import Unsupported
-from .module import LOOP_MARKERS, Function, Module, type_name
-from .values import INT_TYPES, IntV
+from .module import BUFFERS, LOOP_MARKERS, Function, Literal, Module, type_name
+from .values import INT_TYPES, BytesV, IntV
 
-Value = Any  # IntV, or a z3 Bool
+Value = Any  # IntV, BytesV, or a z3 Bool
+MAX_ALLOCATION = 1 << 24
 
 _BINOPS: dict[type, Callable[[IntV, IntV], IntV]] = {
     ast.Add: V.add, ast.Sub: V.sub, ast.Mult: V.mul, ast.BitAnd: V.bit_and,
@@ -40,7 +41,7 @@ class Report:
     line: int
     proved: int = 0
     failures: list[Failure] = field(default_factory=list)
-    queries: list[tuple[str, str]] = field(default_factory=list)  # (title, SMT-LIB) of what was proved
+    queries: list[tuple[str, str, str]] = field(default_factory=list)  # (title, logic, SMT-LIB)
 
 
 @dataclass
@@ -54,9 +55,23 @@ class State:
         return State(dict(self.env), [*self.facts, fact], self.abstracted)
 
 
+def _written(body: list[ast.stmt]) -> set[str]:
+    """Buffers of which the content changes."""
+    return {n.value.id for s in body for n in ast.walk(s) if isinstance(n, ast.Subscript)
+            and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name)}
+
+
 def _assigned(body: list[ast.stmt]) -> set[str]:
     return {n.id for s in body for n in ast.walk(s)
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+
+
+def kind(v: Value) -> str:
+    if isinstance(v, IntV):
+        return "integer"
+    if isinstance(v, BytesV):
+        return "bytearray" if v.mutable else "bytes"
+    return "bool"
 
 
 def is_docstring(s: ast.stmt) -> bool:
@@ -70,6 +85,11 @@ def loop_marker(s: ast.stmt) -> str | None:
     return None
 
 
+def solver_for(logic: str) -> Any:
+    # With quantifiers the general solver is the one that instantiates them.
+    return z3.Solver() if logic == "ABV" else z3.SolverFor(logic)
+
+
 class _Stop(Exception):
     pass
 
@@ -78,6 +98,7 @@ class Prover:
     def __init__(self, module: Module, fn: Function, timeout_ms: int, stop_at_first: bool = False):
         self.module, self.fn, self.timeout_ms, self.stop_at_first = module, fn, timeout_ms, stop_at_first
         self.returns: list[tuple[State, Value]] = []
+        self.explore: dict[int, str] | None = None  # set by paths.py: id(branch node) -> name
         self.report = Report(fn.name, fn.node.lineno)
         self.types: dict[str, str] = dict(fn.params)
         self.entry: dict[str, Value] = {}
@@ -85,6 +106,7 @@ class Prover:
         self.in_contract = 0
         self.line = fn.node.lineno
         self.names = 0
+        self.logic = "QF_BV"
 
     # -- obligations ---------------------------------------------------------
 
@@ -96,10 +118,22 @@ class Prover:
             raise _Stop
 
     def solver(self, facts: list[Any], *more: Any) -> Any:
-        solver = z3.SolverFor("QF_BV")
+        solver = solver_for(self.logic)
         solver.set("timeout", self.timeout_ms)
         solver.add(*facts, *more)
         return solver
+
+    def small_example(self, solver: Any) -> Any:
+        """A model of a satisfiable solver, with short buffers when there is one."""
+        model = solver.model()
+        lengths = [v.length for v in self.entry.values() if isinstance(v, BytesV)]
+        for limit in (4, 16, 64) if lengths else ():
+            solver.push()
+            solver.add(*(V.compare("<=", n, V.const(limit)) for n in lengths))
+            if solver.check() == z3.sat:
+                return solver.model()
+            solver.pop()
+        return model
 
     def prove(self, st: State, goal: Any, rule: str, message: str) -> None:
         if not self.assuming:
@@ -110,9 +144,9 @@ class Prover:
                 # Exported from an unused solver: checking rewrites z3's state into a private dialect.
                 original = z3.Solver()
                 original.add(*st.facts, z3.Not(goal))
-                self.report.queries.append((f"line {self.line} [{rule}] not: {message}", original.sexpr()))
+                self.report.queries.append((f"line {self.line} [{rule}] not: {message}", self.logic, original.sexpr()))
             elif answer == z3.sat:
-                self.fail(rule, message + self.counterexample(solver.model(), st))
+                self.fail(rule, message + self.counterexample(self.small_example(solver), st))
             else:
                 self.fail(rule, f"{message}: undecided ({solver.reason_unknown()}); "
                                 "simplify the contract or raise --timeout")
@@ -122,6 +156,11 @@ class Prover:
     def show(model: Any, v: Value) -> str:
         if isinstance(v, IntV):
             return str(model.eval(v.expr, model_completion=True).as_signed_long())
+        if isinstance(v, BytesV):
+            length = model.eval(v.length.expr, model_completion=True).as_signed_long()
+            shown = bytes(model.eval(v.read(V.const(i)).expr, model_completion=True).as_long()
+                          for i in range(max(0, min(length, 64))))
+            return repr(shown) if length <= 64 else f"<{length} bytes starting {shown[:8]!r}>"
         return str(z3.is_true(model.eval(v, model_completion=True)))
 
     def inputs(self, model: Any) -> str:
@@ -147,14 +186,61 @@ class Prover:
     def fresh(self, st: State, name: str, type_: str) -> Value:
         if type_ == "bool":
             return z3.Bool(self.unused(name))
+        if type_ == "bytes":
+            self.use("QF_ABV")
+            length, constraint = V.fresh(self.unused(f"len.{name}"), 0, V.MAX_LEN)
+            st.facts.append(constraint)
+            return BytesV(V.buffer(self.unused(name)), V.const(0), length)
         v, constraint = V.fresh(self.unused(name), *INT_TYPES[type_])
         st.facts.append(constraint)
         return v
 
+    def use(self, logic: str) -> None:
+        order = ["QF_BV", "QF_ABV", "ABV"]
+        self.logic = max(self.logic, logic, key=order.index)
+
+    def literal(self, st: State, value: Literal) -> Value:
+        if isinstance(value, bool):
+            return z3.BoolVal(value)
+        if isinstance(value, int):
+            return V.const(value)
+        if len(value) > 256:
+            raise Unsupported(None, "bytes literals are limited to 256 bytes")
+        # Named by content: the same name always means the same bytes.
+        self.use("QF_ABV")
+        v = BytesV(V.buffer(f"bytes.{value.hex()}"), V.const(0), V.const(len(value)))
+        st.facts += [V.compare("==", v.read(V.const(i)), V.const(b)) for i, b in enumerate(value)]
+        return v
+
+    def equal(self, a: Value, b: Value) -> Any:
+        """Both of the same kind."""
+        if isinstance(a, IntV):
+            return V.compare("==", a, b)
+        if not isinstance(a, BytesV):
+            return a == b
+        same_length = V.compare("==", a.length, b.length)
+        known = min(a.length.hi, b.length.hi)
+        if self.explore is not None and known > 64:
+            return z3.And(same_length, z3.Bool(self.unused("same")))
+        if known <= 64:
+            return z3.And(same_length, *(z3.Implies(
+                V.compare("<", V.const(i), a.length),
+                V.compare("==", a.read(V.const(i)), b.read(V.const(i)))) for i in range(known)))
+        index, inside = self.any_index(V.const(0), a.length)
+        return z3.And(same_length, z3.ForAll([index.expr], z3.Implies(
+            inside, V.compare("==", a.read(index), b.read(index)))))
+
+    def any_index(self, start: IntV, stop: IntV) -> tuple[IntV, Any]:
+        """A variable to quantify over, and the condition that it is in range(start, stop)."""
+        self.use("ABV")
+        index = IntV(z3.BitVec(self.unused("index"), V.INDEX), 0, V.MAX_LEN)
+        return index, z3.And(index.expr >= 0, V.compare("<=", start, index), V.compare("<", index, stop))
+
     def coerce(self, st: State, v: Value, type_: str, what: str) -> Value:
-        if (type_ == "bool") == isinstance(v, IntV):
-            raise Unsupported(None, f"{what} should be {type_}")
-        if type_ == "bool":
+        if kind(v) != (type_ if type_ in ("bool", *BUFFERS) else "integer"):
+            raise Unsupported(None, f"{what} should be {type_}, not {kind(v)}"
+                              + ("; use bytes(...)" if kind(v) == "bytearray" else ""))
+        if not isinstance(v, IntV):
             return v
         lo, hi = INT_TYPES[type_]
         self.prove(st, V.in_range(v, lo, hi), "overflow", f"{what} may not fit in {type_}")
@@ -163,33 +249,87 @@ class Prover:
     def int_(self, st: State, e: ast.expr) -> IntV:
         v = self.eval(st, e)
         if not isinstance(v, IntV):
-            raise Unsupported(e, "expected an integer, got a bool")
+            raise Unsupported(e, f"expected an integer, not {kind(v)}")
         return v
 
     def bool_(self, st: State, e: ast.expr) -> Any:
         v = self.eval(st, e)
-        if isinstance(v, IntV):
-            raise Unsupported(e, "expected a bool, got an integer")
+        if kind(v) != "bool":
+            raise Unsupported(e, f"expected a bool, not {kind(v)}")
         return v
 
     def truth(self, st: State, e: ast.expr) -> Any:
         v = self.eval(st, e)
+        if isinstance(v, BytesV):
+            v = v.length
         return V.compare("!=", v, V.const(0)) if isinstance(v, IntV) else v
 
     def under(self, st: State, guard: Any, evaluate: Callable[[], Value]) -> Value:
         """Evaluate something that only runs when guard holds."""
         n = len(st.facts)
         st.facts.append(guard)
+        marks = {k: x for k, x in st.env.items() if k[0] == "#"}
         v = evaluate()
+        for k, x in marks.items():
+            if st.env[k] is not x:
+                st.env[k] = z3.If(guard, st.env[k], x)
         learned = st.facts[n + 1:]
         del st.facts[n:]
         if learned:
             st.facts.append(z3.Implies(guard, z3.And(*learned)))
         return v
 
+    def mark(self, st: State, node: ast.AST, taken: Any) -> None:
+        """When exploring, remember which way a branch went."""
+        if self.explore is not None and (name := self.explore.get(id(node))):
+            for way, went in (("+", taken), ("-", z3.Not(taken))):
+                st.env[f"#{name}{way}"] = z3.Or(st.env[f"#{name}{way}"], went)
+
+    def loop_marks(self, before: State, head: State, s: ast.stmt, entered: Any) -> None:
+        """Earlier rounds of a loop may have gone any way inside it."""
+        if self.explore is None:
+            return
+        self.mark(head, s, entered)
+        inside = {self.explore[id(n)] for n in ast.walk(s) if id(n) in self.explore and n is not s}
+        todo = [n.func.id for n in ast.walk(s) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+        while todo:
+            if (callee := self.module.functions.get(todo.pop())) is not None:
+                inside |= {self.explore[id(n)] for n in ast.walk(callee.node) if id(n) in self.explore}
+                todo += [n.func.id for n in ast.walk(callee.node)
+                         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+        for name in inside:
+            for way in "+-":
+                k = f"#{name}{way}"
+                head.env[k] = z3.Or(before.env[k], z3.And(entered, z3.Bool(self.unused("earlier"))))
+
+    def enter(self, st: State, callee: Function, args: dict[str, Value]) -> Value:
+        """When exploring, walk through the callee instead of trusting its contract."""
+        saved = self.fn, self.types, self.entry, self.returns
+        n, marks = len(st.facts), {k: x for k, x in st.env.items() if k[0] == "#"}
+        self.fn, self.types, self.entry, self.returns = callee, dict(callee.params), args, []
+        try:
+            self.declare()
+            self.block(State({**marks, **args}, list(st.facts), st.abstracted), callee.node.body)
+            ends = self.returns
+        finally:
+            self.fn, self.types, self.entry, self.returns = saved
+        conditions = [z3.And(*end.facts[n:]) for end, _ in ends]
+        st.facts.append(z3.Or(*conditions))
+        (last, result), rest = ends[-1], list(zip(conditions, ends))[:-1]
+        env = {k: last.env[k] for k in marks}
+        for condition, (end, value) in reversed(rest):
+            result = self.merge(condition, value, result)
+            env = {k: z3.If(condition, end.env[k], env[k]) for k in marks}
+        st.env.update(env)
+        st.abstracted = st.abstracted or any(end.abstracted for end, _ in ends)
+        return result
+
     def merge(self, cond: Any, a: Value, b: Value) -> Value | None:
-        if isinstance(a, IntV) != isinstance(b, IntV):
+        if kind(a) != kind(b):
             return None
+        if isinstance(a, BytesV):
+            return BytesV(z3.If(cond, a.array, b.array), V.ite(cond, a.offset, b.offset),
+                          V.ite(cond, a.length, b.length), a.mutable)
         return V.ite(cond, a, b) if isinstance(a, IntV) else z3.If(cond, a, b)
 
     # -- expressions ---------------------------------------------------------
@@ -205,18 +345,15 @@ class Prover:
 
     def _eval(self, st: State, e: ast.expr) -> Value:
         match e:
-            case ast.Constant(value=bool() as b):
-                return z3.BoolVal(b)
-            case ast.Constant(value=int() as n):
-                return V.const(n)
+            case ast.Constant(value=bool() | int() | bytes() as value):
+                return self.literal(st, value)
             case ast.Name(id=name):
                 if name in st.env:
                     return st.env[name]
                 if name in self.fn.locals:
                     raise Unsupported(e, f"'{name}' may be unassigned (or differ in type) here")
                 if name in self.module.constants:
-                    c = self.module.constants[name]
-                    return z3.BoolVal(c) if isinstance(c, bool) else V.const(c)
+                    return self.literal(st, self.module.constants[name])
                 raise Unsupported(e, f"'{name}' is not a parameter, local or module-level integer constant")
             case ast.UnaryOp(op=ast.Not()):
                 return z3.Not(self.truth(st, e.operand))
@@ -232,6 +369,7 @@ class Prover:
                 return self.compare(st, e)
             case ast.IfExp():
                 c = self.truth(st, e.test)
+                self.mark(st, e, c)
                 a = self.under(st, c, lambda: self.eval(st, e.body))
                 b = self.under(st, z3.Not(c), lambda: self.eval(st, e.orelse))
                 merged = self.merge(c, a, b)
@@ -240,10 +378,64 @@ class Prover:
                 return merged
             case ast.Call():
                 return self.call(st, e)
+            case ast.Subscript(value=source, slice=ast.Slice(lower=lower, upper=upper, step=None)):
+                buf = self.buffer(st, source)
+                start = self.int_(st, lower) if lower else V.const(0)
+                stop = self.int_(st, upper) if upper else buf.length
+                # Python would quietly return fewer bytes, or count from the end.
+                self.prove(st, z3.And(V.compare("<=", V.const(0), start), V.compare("<=", start, stop),
+                                      V.compare("<=", stop, buf.length)), "bounds", "slice may go outside the buffer")
+                return buf.slice(V.narrow(start, 0, V.MAX_LEN), V.narrow(stop, 0, V.MAX_LEN))
+            case ast.Subscript(value=source, slice=index) if not isinstance(index, ast.Slice):
+                buf = self.buffer(st, source)
+                return buf.read(self.index(st, buf, index, "read"))
         raise Unsupported(e, f"{type(e).__name__} is outside the verified subset")
 
+    def buffer(self, st: State, e: ast.expr) -> BytesV:
+        v = self.eval(st, e)
+        if not isinstance(v, BytesV):
+            raise Unsupported(e, f"only bytes and bytearray can be indexed, not {kind(v)}")
+        return v
+
+    def index(self, st: State, buf: BytesV, e: ast.expr, what: str) -> IntV:
+        i = self.int_(st, e)
+        # A negative index is legal Python that touches the wrong end, so it counts as outside too.
+        self.prove(st, z3.And(V.compare("<=", V.const(0), i), V.compare("<", i, buf.length)),
+                   "bounds", f"{what} may be outside the buffer")
+        return V.narrow(i, 0, V.MAX_LEN)
+
+    def allocate(self, st: State, size: IntV, mutable: bool) -> BytesV:
+        self.use("QF_ABV")
+        self.prove(st, V.in_range(size, 0, MAX_ALLOCATION), "allocation",
+                   f"buffer size may be negative or above {MAX_ALLOCATION} bytes")
+        return V.zeros(V.narrow(size, 0, MAX_ALLOCATION), mutable)
+
+    def for_all(self, st: State, e: ast.expr) -> Any:
+        """all(condition for i in range(...))"""
+        if self.explore is not None:
+            return z3.Bool(self.unused("all"))  # could be either: explores too many paths, never too few
+        match e:
+            case ast.GeneratorExp(elt=condition, generators=[ast.comprehension(
+                    target=ast.Name(id=name), ifs=[], is_async=0,
+                    iter=ast.Call(func=ast.Name(id="range"), args=[*args], keywords=[]))]) if len(args) in (1, 2):
+                bounds = [self.int_(st, x) for x in args]
+            case _:
+                raise Unsupported(e, "all needs the form all(condition for i in range(...))")
+        start, stop = bounds if len(bounds) == 2 else (V.const(0), bounds[0])
+        self.prove(st, V.compare("<=", V.const(0), start), "bounds", "range in all(...) may start below 0")
+        index, inside = self.any_index(start, stop)
+        saved, n = st.env, len(st.facts)
+        st.env = {**saved, name: index}
+        st.facts.append(inside)
+        try:
+            body = self.bool_(st, condition)
+        finally:
+            st.env = saved
+            del st.facts[n:]  # they speak of this one index only
+        return z3.ForAll([index.expr], z3.Implies(inside, body))
+
     def binop(self, st: State, op: ast.operator, a: Value, b: Value, node: ast.AST) -> Value:
-        if not isinstance(a, IntV) and not isinstance(b, IntV):
+        if kind(a) == kind(b) == "bool":
             if isinstance(op, ast.BitAnd):
                 return z3.And(a, b)
             if isinstance(op, ast.BitOr):
@@ -251,7 +443,7 @@ class Prover:
             if isinstance(op, ast.BitXor):
                 return z3.Xor(a, b)
         if not isinstance(a, IntV) or not isinstance(b, IntV):
-            raise Unsupported(node, "arithmetic on bools; use int(...)")
+            raise Unsupported(node, f"arithmetic on {kind(a)} and {kind(b)}")
         if type(op) not in _BINOPS:
             raise Unsupported(node, f"operator {type(op).__name__} is outside the verified subset")
         if isinstance(op, (ast.LShift, ast.RShift)):
@@ -277,10 +469,11 @@ class Prover:
                 raise Unsupported(e, f"comparison {type(op).__name__} is outside the verified subset")
             if isinstance(a, IntV) and isinstance(b, IntV):
                 parts.append(V.compare(symbol, a, b))
-            elif not isinstance(a, IntV) and not isinstance(b, IntV) and symbol in ("==", "!="):
-                parts.append(a == b if symbol == "==" else a != b)
+            elif symbol in ("==", "!=") and (kind(a) == kind(b) or {kind(a), kind(b)} <= BUFFERS):
+                same = self.equal(a, b)
+                parts.append(same if symbol == "==" else z3.Not(same))
             else:
-                raise Unsupported(e, "cannot compare a bool with an integer, or order bools")
+                raise Unsupported(e, f"cannot compare {kind(a)} {symbol} {kind(b)}")
         return z3.And(*parts) if len(parts) > 1 else parts[0]
 
     def call(self, st: State, e: ast.Call) -> Value:
@@ -289,10 +482,22 @@ class Prover:
         name = e.func.id
         if name in self.fn.locals:
             raise Unsupported(e, f"'{name}' is a local variable")
+        if name == "all" and len(e.args) == 1 and not e.keywords:
+            if not self.in_contract:
+                raise Unsupported(e, "all(...) is for contracts and invariants; use a loop")
+            return self.for_all(st, e.args[0])
+        if name == "len" and len(e.args) == 1 and not e.keywords:
+            return self.buffer(st, e.args[0]).length
+        if name in BUFFERS and len(e.args) == 1 and not e.keywords:
+            source = self.eval(st, e.args[0])
+            if isinstance(source, BytesV):
+                return replace(source, mutable=name == "bytearray")
+            if isinstance(source, IntV):
+                return self.allocate(st, source, name == "bytearray")
         if name in ("abs", "min", "max", "int") and not e.keywords:
             if name == "int" and len(e.args) == 1:
                 v = self.eval(st, e.args[0])
-                return v if isinstance(v, IntV) else V.ite(v, V.const(1), V.const(0))
+                return V.ite(v, V.const(1), V.const(0)) if kind(v) == "bool" else self.int_(st, e.args[0])
             args = [self.int_(st, x) for x in e.args]
             if name == "abs" and len(args) == 1:
                 return V.ite(V.compare("<", args[0], V.const(0)), V.sub(V.const(0), args[0]), args[0])
@@ -304,7 +509,7 @@ class Prover:
         callee = self.module.functions.get(name)
         if callee is None:
             raise Unsupported(e, f"'{name}' has no contract; only verified functions of this module, "
-                                 "abs, min, max and int can be called")
+                                 "abs, min, max, int, len, bytes and bytearray can be called")
         if self.in_contract:
             raise Unsupported(e, "contracts cannot call functions")
 
@@ -323,6 +528,8 @@ class Prover:
         for lam in callee.requires:
             goal = self.contract(st, lam, args_env, assume=True)
             self.prove(st, goal, "precondition", f"precondition of {name}() may not hold")
+        if self.explore is not None:
+            return self.enter(st, callee, args_env)
         result = self.fresh(st, name, callee.returns)
         st.abstracted = True
         for lam in callee.ensures:
@@ -361,6 +568,22 @@ class Prover:
             v = self.coerce(st, v, self.types[name], f"value assigned to '{name}'")
         st.env[name] = v
 
+    def no_alias(self, st: State, e: ast.expr) -> None:
+        """Two names for one bytearray would make a write through one invisible in the other."""
+        parts = [e.body, e.orelse] if isinstance(e, ast.IfExp) else []
+        for x in parts:
+            self.no_alias(st, x)
+        if isinstance(e, ast.Name) and isinstance(st.env.get(e.id), BytesV) and st.env[e.id].mutable:
+            raise Unsupported(e, f"'{e.id}' would get a second name; copy it with bytearray({e.id})")
+
+    def write(self, st: State, name: str, where: ast.expr, value: IntV) -> None:
+        buf = st.env.get(name)
+        if not isinstance(buf, BytesV) or not buf.mutable or isinstance(where, ast.Slice):
+            raise Unsupported(where, f"only single bytes of a local bytearray can be written, not '{name}[...]'")
+        i = self.index(st, buf, where, "write")
+        self.prove(st, V.in_range(value, 0, 255), "overflow", "value written may not fit in a byte")
+        st.env[name] = buf.write(i, V.narrow(value, 0, 255))
+
     def stmt(self, st: State, s: ast.stmt) -> State | None:
         match s:
             case ast.Pass():
@@ -369,11 +592,22 @@ class Prover:
                 return st
             case ast.Expr() if loop_marker(s):
                 raise Unsupported(s, f"{loop_marker(s)} must be at the top of a loop body")
+            case ast.Assign(targets=[ast.Subscript(value=ast.Name(id=name), slice=where)]):
+                self.write(st, name, where, self.int_(st, s.value))
+                return st
+            case ast.AugAssign(target=ast.Subscript(value=ast.Name(id=name) as source, slice=where)):
+                buf = self.buffer(st, source)
+                current = buf.read(self.index(st, buf, where, "read"))
+                self.write(st, name, where, self.binop(st, s.op, current, self.int_(st, s.value), s))
+                return st
             case ast.Assign(targets=[ast.Name(id=name)]):
+                self.no_alias(st, s.value)
                 self.assign(st, name, self.eval(st, s.value))
                 return st
             case ast.Assign(targets=[ast.Tuple(elts=targets)], value=ast.Tuple(elts=exprs)) \
                     if len(targets) == len(exprs) and all(isinstance(t, ast.Name) for t in targets):
+                for x in exprs:
+                    self.no_alias(st, x)
                 vals = [self.eval(st, x) for x in exprs]
                 for t, v in zip(targets, vals):
                     assert isinstance(t, ast.Name)
@@ -381,6 +615,7 @@ class Prover:
                 return st
             case ast.AnnAssign(target=ast.Name(id=name)):
                 if s.value is not None:
+                    self.no_alias(st, s.value)
                     self.assign(st, name, self.eval(st, s.value))
                 return st
             case ast.AugAssign(target=ast.Name(id=name)):
@@ -398,7 +633,7 @@ class Prover:
                 v = self.eval(st, s.value)
                 self.line = s.lineno
                 result = self.coerce(st, v, self.fn.returns, "return value")
-                self.returns.append((State({}, list(st.facts), st.abstracted), result))
+                self.returns.append((State(dict(st.env), list(st.facts), st.abstracted), result))
                 for lam in self.fn.ensures:
                     goal = self.contract(st, lam, {**self.entry, "result": result})
                     self.prove(st, goal, "postcondition",
@@ -414,6 +649,7 @@ class Prover:
 
     def if_(self, st: State, s: ast.If) -> State | None:
         c = self.truth(st, s.test)
+        self.mark(st, s, c)
         n = len(st.facts)
         a = self.block(st.fork(c), s.body)
         b = self.block(st.fork(z3.Not(c)), s.orelse)
@@ -448,10 +684,16 @@ class Prover:
             self.in_contract -= 1
             self.prove(st, goal, "invariant", f"loop invariant may not hold {when}")
 
-    def havoc(self, st: State, names: set[str]) -> State:
-        """Forget what the loop body may change, keeping only declared types."""
+    def havoc(self, st: State, body: list[ast.stmt]) -> State:
+        """Forget what the loop body may change, keeping only declared types and buffer sizes."""
         out = State(dict(st.env), list(st.facts), True)
+        names = _assigned(body)
+        for name in sorted(_written(body) & st.env.keys() - names):
+            if isinstance(buf := st.env[name], BytesV):
+                out.env[name] = replace(buf, array=V.buffer(self.unused(name)))
         for name in sorted(names & st.env.keys()):
+            if isinstance(st.env[name], BytesV) and st.env[name].mutable:
+                raise Unsupported(None, f"bytearray '{name}' cannot be replaced inside a loop")
             if name not in self.types:
                 raise Unsupported(None, f"'{name}' changes in a loop; declare it, e.g. '{name}: u32 = ...'")
             out.env[name] = self.fresh(out, name, self.types[name])
@@ -462,13 +704,17 @@ class Prover:
         if len(measures) != 1:
             raise Unsupported(s, "while needs one decreases(...) to prove that it terminates")
         self.invariants(st, invariants, "on entry")
-        head = self.havoc(st, _assigned(body))
+        head = self.havoc(st, body)
+        entered = z3.BoolVal(True)
+        if self.explore is not None:
+            entered = self.truth(st.fork(entered), s.test)
+            self.loop_marks(st, head, s, entered)
         self.assuming += 1
         self.invariants(head, invariants, "")
         self.assuming -= 1
         self.line = s.lineno
         c = self.truth(head, s.test)
-        inner = head.fork(c)
+        inner = head.fork(z3.And(c, entered))
         before = self.int_(inner, measures[0])
         self.prove(inner, V.compare(">=", before, V.const(0)), "termination", "loop measure may be negative")
         end = self.block(inner, body)
@@ -497,7 +743,8 @@ class Prover:
         entry = State({**st.env, i: start}, list(st.facts), st.abstracted)
         self.invariants(entry, invariants, "on entry")
         st = State(st.env, entry.facts, entry.abstracted)
-        head = self.havoc(st, _assigned(body))
+        head = self.havoc(st, body)
+        self.loop_marks(st, head, s, V.compare("<", start, stop))
         index, in_bounds = V.fresh(self.unused(i), start.lo, max(start.hi, stop.hi))
         head.facts += [in_bounds, V.compare(">=", index, start),
                        z3.Or(V.compare("<=", index, stop), V.compare("==", index, start))]
@@ -523,7 +770,7 @@ class Prover:
         for n in ast.walk(self.fn.node):
             if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
                 name = n.target.id
-                t = type_name(n.annotation, f"variable '{name}'", n)
+                t = type_name(n.annotation, f"variable '{name}'", n, local=True)
                 if self.types.setdefault(name, t) != t:
                     raise Unsupported(n, f"'{name}' is declared with two different types")
 

@@ -80,7 +80,7 @@ def weaknesses(old_module: Module, old: Function, new_module: Module, new: Funct
     if list(old.params) != list(new.params):
         return [f"parameters changed from ({', '.join(old.params)}) to ({', '.join(new.params)})"]
     kept = [(c.args, c.result) for c in new.cases]
-    problems = [f"case {tuple(c.args)} -> {c.result} was removed or changed" for c in old.cases
+    problems = [f"case {tuple(c.args)} -> {c.result!r} was removed or changed" for c in old.cases
                 if repr((c.args, c.result)) not in map(repr, kept)]
 
     # Two provers because each contract reads the constants of its own module version.

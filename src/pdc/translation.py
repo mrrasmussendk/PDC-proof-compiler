@@ -68,8 +68,8 @@ def _expected_guards(module: Module, name: str) -> list[ast.expr]:
     fn = module.functions[name]
     tests = []
     for p, t in fn.params.items():
-        text = f"type({p}) is not bool"
-        if t != "bool":
+        text = f"type({p}) is not {t}"
+        if t in INT_TYPES:
             lo, hi = INT_TYPES[t]
             text = f"type({p}) is not int or not ({lo} <= {p} <= {hi})"
         tests.append(ast.parse(text, mode="eval").body)

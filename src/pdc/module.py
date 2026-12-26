@@ -15,14 +15,17 @@ SPEC_ONLY = {"requirement", "secret", "open_result"}
 CONTRACTS = {"requires", "ensures", "case", "verify"} | SPEC_ONLY
 LOOP_MARKERS = {"invariant", "decreases"}
 # Builtins the prover interprets or the emitted guards rely on.
-TRUSTED_BUILTINS = {"abs", "min", "max", "int", "bool", "range", "type", "ValueError"}
+TRUSTED_BUILTINS = {"abs", "min", "max", "int", "bool", "range", "type", "ValueError",
+                    "len", "bytes", "bytearray", "all"}
+BUFFERS = {"bytes", "bytearray"}
+Literal = int | bool | bytes
 
 
 @dataclass
 class Case:
     line: int
-    args: list[int | bool]
-    result: int | bool
+    args: list[Literal]
+    result: Literal
 
 
 @dataclass
@@ -56,18 +59,22 @@ class Function:
 class Module:
     tree: ast.Module
     functions: dict[str, Function]
-    constants: dict[str, int | bool]
+    constants: dict[str, Literal]
     unverified: list[str]
     errors: list[Unsupported]
 
 
-def type_name(annotation: ast.expr | None, what: str, where: ast.AST) -> str:
-    if isinstance(annotation, ast.Name) and (annotation.id in INT_TYPES or annotation.id == "bool"):
+def type_name(annotation: ast.expr | None, what: str, where: ast.AST, local: bool = False) -> str:
+    if isinstance(annotation, ast.Name) and annotation.id in {*INT_TYPES, "bool", "bytes"}:
         return annotation.id
+    if isinstance(annotation, ast.Name) and annotation.id == "bytearray":
+        if local:
+            return annotation.id
+        raise Unsupported(annotation, f"{what}: a bytearray could be changed from outside; use bytes")
     if isinstance(annotation, ast.Name) and annotation.id == "int":
         raise Unsupported(annotation, f"{what}: plain int has no width; use e.g. u32 or i64")
     raise Unsupported(annotation or where,
-                      f"{what} needs a type: bool, " + ", ".join(sorted(INT_TYPES)))
+                      f"{what} needs a type: bool, bytes, " + ", ".join(sorted(INT_TYPES)))
 
 
 def _names(node: ast.AST | None) -> set[str]:
@@ -98,13 +105,13 @@ def _bindings(nodes: list[ast.stmt]) -> Iterator[str]:
         todo += ast.iter_child_nodes(n)
 
 
-def _literal(node: ast.expr) -> int | bool:
+def _literal(node: ast.expr) -> Literal:
     try:
         value = ast.literal_eval(node)
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
         value = None
-    if type(value) not in (int, bool):
-        raise Unsupported(node, "expected an integer or bool literal")
+    if type(value) not in (int, bool, bytes):
+        raise Unsupported(node, "expected an integer, bool or bytes literal")
     return value  # type: ignore[return-value]
 
 
@@ -118,6 +125,7 @@ def _contract_lambda(lam: ast.expr, name: str, fn: Function) -> ast.Lambda:
     unknown = bound - set(fn.params) - (set() if name == "requires" else {"result"})
     if unknown:
         raise Unsupported(lam, f"{name}: unknown parameter(s) {', '.join(sorted(unknown))}")
+    bound |= {n.id for n in ast.walk(lam.body) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
     hidden = (_names(lam.body) - bound) & (fn.locals | {"result"})
     if hidden:
         raise Unsupported(lam, f"{name}: add {', '.join(sorted(hidden))} to the lambda's parameters")
@@ -194,8 +202,11 @@ def _parse_function(node: ast.FunctionDef, spec: bool = False) -> Function:
     return fn
 
 
-def parse(source: bytes, path: str, spec: bool = False) -> Module:
-    """Raises SyntaxError or ValueError when the source cannot be parsed."""
+def parse(source: bytes, path: str, spec: bool = False, required: frozenset[str] = frozenset()) -> Module:
+    """Raises SyntaxError or ValueError when the source cannot be parsed.
+
+    Functions named in required are verified even without a contract or a pdc type.
+    """
     tree = ast.parse(source, path)
     errors: list[Unsupported] = []
     imported: set[str] = set()
@@ -219,7 +230,7 @@ def parse(source: bytes, path: str, spec: bool = False) -> Module:
         annotations = [p.annotation for p in (*f.args.posonlyargs, *f.args.args, *f.args.kwonlyargs)]
         typed = set().union(*(_names(x) for x in (*annotations, f.returns))) & set(INT_TYPES) & imported
         top_level = f in tree.body and isinstance(f, ast.FunctionDef)
-        if not used and not (typed and top_level):
+        if not used and not (top_level and (typed or f.name in required or spec)):
             unverified.append(f.name)
             continue
         owned.update(ast.walk(f))
@@ -243,7 +254,7 @@ def parse(source: bytes, path: str, spec: bool = False) -> Module:
     bound = list(_bindings(tree.body))
     bound += [x for n in ast.walk(tree) if isinstance(n, ast.Global) for x in n.names]
     counts = {x: bound.count(x) for x in set(bound)}
-    constants: dict[str, int | bool] = {}
+    constants: dict[str, Literal] = {}
     for s in tree.body:
         target = s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else (
             s.target if isinstance(s, ast.AnnAssign) else None)

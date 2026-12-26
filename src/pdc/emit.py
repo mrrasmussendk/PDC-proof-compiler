@@ -10,7 +10,7 @@ from .prover import is_docstring, loop_marker
 from .values import INT_TYPES
 
 
-class _Erase(ast.NodeTransformer):
+class Eraser(ast.NodeTransformer):
     def visit_Expr(self, node: ast.Expr) -> ast.AST | None:
         return None if loop_marker(node) else node
 
@@ -20,6 +20,9 @@ class _Erase(ast.NodeTransformer):
     def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.AST:
         node.annotation = _plain(node.annotation)
         return node
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        return self._fill(node)
 
     def _fill(self, node: ast.stmt) -> ast.AST:
         self.generic_visit(node)
@@ -38,8 +41,8 @@ def _plain(annotation: ast.expr | None) -> ast.expr:
 def _guards(fn: Function) -> list[ast.stmt]:
     lines = []
     for p, t in fn.params.items():
-        if t == "bool":
-            lines.append((f"type({p}) is not bool", f"{p} must be bool"))
+        if t not in INT_TYPES:
+            lines.append((f"type({p}) is not {t}", f"{p} must be {t}"))
         else:
             lo, hi = INT_TYPES[t]
             lines.append((f"type({p}) is not int or not {lo} <= {p} <= {hi}", f"{p} must be {t}"))
@@ -62,7 +65,7 @@ def emit(module: Module, source: bytes) -> bytes:
             node.returns = _plain(node.returns)
             node.decorator_list = []
             doc = [node.body[0]] if is_docstring(node.body[0]) else []
-            body = [r for s in node.body[len(doc):] if (r := _Erase().visit(s)) is not None]
+            body = [r for s in node.body[len(doc):] if (r := Eraser().visit(s)) is not None]
             node.body = [*doc, *_guards(module.functions[node.name]), *body]
 
     used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
