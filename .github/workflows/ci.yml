@@ -40,4 +40,9 @@ jobs:
           source: examples/agent/src
           spec: examples/agent/spec
           cross-check: "true"
+      - uses: ./
+        with:
+          source: examples/handlers/src
+          spec: examples/handlers/spec
+          cross-check: "true"
       - run: python -m pdc audit dist --replay --cross-check

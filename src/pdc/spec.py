@@ -11,8 +11,10 @@ from __future__ import annotations
 import ast
 import copy
 import hashlib
+import sys
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Iterable
 
 import z3
 
@@ -20,7 +22,9 @@ from .diagnostics import Diagnostic, Unsupported
 from .module import BUFFERS, Function, Module, parse
 from .mutation import ambiguity, code_nodes
 from .protection import weaknesses
+from .effects import Interface, check_needs, is_interface, parse_interface
 from .prover import Prover, Report, State, is_docstring
+from .security import Suppression, scan
 
 
 @dataclass
@@ -29,6 +33,8 @@ class Spec:
     modules: dict[str, Module] = field(default_factory=dict)
     contents: dict[str, bytes] = field(default_factory=dict)
     problems: list[Diagnostic] = field(default_factory=list)
+    interfaces: dict[str, Interface] = field(default_factory=dict)  # by the name that code imports
+    suppressions: list[Suppression] = field(default_factory=list)
 
     @property
     def sha256(self) -> str:
@@ -92,6 +98,16 @@ def load(root: Path, files: list[str], timeout_ms: int) -> Spec:
             spec.problems.append(Diagnostic(path, line or 1, "spec", message))
 
         try:
+            tree = ast.parse(data, shown)
+            if is_interface(tree):
+                name = dotted(rel)
+                spec.interfaces[name], wrong = parse_interface(rel, name, tree)
+                for line, message in wrong:
+                    report(line, message)
+                found, allowed = scan(data, tree, shown)
+                spec.problems += found
+                spec.suppressions += allowed
+                continue
             module = parse(data, shown, spec=True)
         except (SyntaxError, ValueError, RecursionError) as e:
             report(getattr(e, "lineno", None), str(e))
@@ -108,23 +124,51 @@ def load(root: Path, files: list[str], timeout_ms: int) -> Spec:
                 if r.id in seen:
                     report(r.line, f"requirement {r.id} is also defined in {seen[r.id]}")
                 seen[r.id] = f"{shown}:{r.line}"
+        for h in module.handlers.values():
+            if h.id in seen:
+                report(h.node.lineno, f"requirement {h.id} is also defined in {seen[h.id]}")
+            seen[h.id] = f"{shown}:{h.node.lineno}"
+    names = [name for i in spec.interfaces.values() for name in i.functions]
+    names += [fn.name for m in spec.modules.values() for fn in m.functions.values()]
+    needed = {n.id for i in spec.interfaces.values() for f in i.functions.values() for lam in f.needs
+              for n in ast.walk(lam.body) if isinstance(n, ast.Name)} | {
+        r for m in spec.modules.values() for h in m.handlers.values() for r in h.returns}
+    if twice := sorted(n for n in needed if names.count(n) > 1):
+        spec.problems.append(Diagnostic(root.as_posix(), 1, "spec", f"{', '.join(twice)}: more than one function has this "
+                                        "name, so 'needs' or 'returns' would be ambiguous"))
+    predicates = {fn.name: len(fn.params) for m in spec.modules.values() for fn in m.functions.values() if fn.returns == "bool"}
+    for interface in spec.interfaces.values():
+        spec.problems += [Diagnostic((root / interface.rel).as_posix(), line, "spec", message)
+                          for line, message in check_needs(interface, predicates)]
+    approved = {name for i in spec.interfaces.values() for name in i.functions}
+    for rel, module in spec.modules.items():
+        spec.problems += [Diagnostic((root / rel).as_posix(), h.node.lineno, "spec", f"{name}: '{r}' is not an approved function")
+                          for name, h in module.handlers.items() for r in h.returns if r not in approved]
     if not seen and not spec.problems:
         spec.problems.append(Diagnostic(root.as_posix(), 1, "spec", "the specification has no requirements"))
     return spec
 
 
-def extra_code(module: Module) -> list[tuple[int, str]]:
+def dotted(rel: str) -> str:
+    """The name under which a file is imported."""
+    parts = list(PurePosixPath(rel).with_suffix("").parts)
+    return ".".join(parts[:-1] if parts[-1] == "__init__" and len(parts) > 1 else parts)
+
+
+def extra_code(module: Module, interfaces: Iterable[str] = ()) -> list[tuple[int, str]]:
     """Module-level statements that are not part of what is proved."""
     out = []
     for s in module.tree.body:
         if is_docstring(s) or isinstance(s, ast.ImportFrom) and s.module in ("pdc", "__future__") and not s.level:
+            continue
+        if module.handlers and isinstance(s, ast.ImportFrom) and (s.module or "") in interfaces and not s.level:
             continue
         if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if s.name in module.unverified:
                 out.append((s.lineno, f"unverified function '{s.name}'"))
             continue
         targets = s.targets if isinstance(s, ast.Assign) else [s.target] if isinstance(s, ast.AnnAssign) else []
-        if len(targets) == 1 and isinstance(targets[0], ast.Name) and targets[0].id in module.constants:
+        if len(targets) == 1 and isinstance(targets[0], ast.Name) and targets[0].id in module.constants.keys() | module.texts.keys():
             continue
         out.append((s.lineno, f"module-level {type(s).__name__} statement"))
     return out
@@ -146,9 +190,36 @@ class _Inline(ast.NodeTransformer):
         return literal
 
 
+def importable(spec: Spec) -> set[str]:
+    return spec.interfaces.keys() | {dotted(rel) for rel in spec.modules}
+
+
+def shadowed(spec: Spec, files: list[str]) -> list[tuple[str, str]]:
+    """Files that Python would import instead of what a handler asked for."""
+    names = importable(spec)
+    out = [(rel, f"'{name}' is also the name of a Python library module")
+           for rel, name in [*((i.rel, n) for n, i in spec.interfaces.items()), *((r, dotted(r)) for r in spec.modules)]
+           if any(m.handlers for m in spec.modules.values()) and name.split(".")[0] in sys.stdlib_module_names]
+    own = {**{i.rel: n for n, i in spec.interfaces.items()}, **{rel: dotted(rel) for rel in spec.modules}}
+    for rel in sorted({*files, *own}):
+        parts = rel.removesuffix("/__init__.py").split("/")
+        name = ".".join([*parts[:-1], parts[-1].split(".")[0]])
+        if any(rel != r and (n == name or n.startswith(name + ".") and not rel.endswith("/__init__.py"))
+               for r, n in own.items()) or rel in files and rel in {i.rel for i in spec.interfaces.values()}:
+            out.append((rel, "would be imported instead of a file that the specification names"))
+    return out
+
+
+def called_by_handlers(module: Module) -> list[str]:
+    """Proved functions that handlers call."""
+    nodes = [*(h.node for h in module.handlers.values()), *module.helpers.values()]
+    return sorted({n.func.id for f in nodes for n in ast.walk(f) if isinstance(n, ast.Call)
+                   and isinstance(n.func, ast.Name)} & module.functions.keys())
+
+
 def attach(spec: Spec, rel: str, module: Module, shown: str) -> list[Diagnostic]:
     """Add the specification of one file to its code, before proving. Reports what is missing or extra."""
-    out = [Diagnostic(shown, line, "beyond-spec", f"{what} cannot be proved") for line, what in extra_code(module)]
+    out = [Diagnostic(shown, line, "beyond-spec", f"{what} cannot be proved") for line, what in extra_code(module, importable(spec))]
     wanted = spec.modules[rel].functions if rel in spec.modules else {}
     for name, required in wanted.items():
         fn = module.functions.get(name)
@@ -168,7 +239,7 @@ def attach(spec: Spec, rel: str, module: Module, shown: str) -> list[Diagnostic]
 
     calls = {name: {n.func.id for n in ast.walk(fn.node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
              & module.functions.keys() for name, fn in module.functions.items()}
-    reached, todo = set(), [n for n in wanted if n in calls]
+    reached, todo = set(), [n for n in wanted if n in calls] + called_by_handlers(module)
     while todo:
         name = todo.pop()
         if name not in reached:

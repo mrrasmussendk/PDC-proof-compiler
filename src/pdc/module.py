@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 from dataclasses import dataclass, field
-from typing import Iterator
+from typing import Any, Iterator
 
 from . import __all__ as PDC_NAMES
 from .diagnostics import Unsupported
 from .values import INT_TYPES
 
-SPEC_ONLY = {"requirement", "secret", "open_result"}
+SPEC_ONLY = {"requirement", "secret", "open_result", "handler", "approved", "needs", "comes_from"}
 CONTRACTS = {"requires", "ensures", "case", "verify"} | SPEC_ONLY
 LOOP_MARKERS = {"invariant", "decreases"}
 # Builtins the prover interprets or the emitted guards rely on.
@@ -56,12 +57,29 @@ class Function:
 
 
 @dataclass
+class Handler:
+    """A function that may use approved interfaces; see effects.py. id and what follows: specification only."""
+    node: ast.FunctionDef
+    params: dict[str, str]
+    id: str = ""
+    text: str = ""
+    returns: list[str] = field(default_factory=list)
+
+    @property
+    def name(self) -> str:
+        return self.node.name
+
+
+@dataclass
 class Module:
     tree: ast.Module
     functions: dict[str, Function]
     constants: dict[str, Literal]
     unverified: list[str]
     errors: list[Unsupported]
+    handlers: dict[str, Handler] = field(default_factory=dict)
+    helpers: dict[str, ast.FunctionDef] = field(default_factory=dict)  # private functions that handlers call
+    texts: dict[str, Any] = field(default_factory=dict)  # further constants, for handlers
 
 
 def type_name(annotation: ast.expr | None, what: str, where: ast.AST, local: bool = False) -> str:
@@ -215,10 +233,75 @@ def _parse_function(node: ast.FunctionDef, spec: bool = False) -> Function:
     return fn
 
 
-def parse(source: bytes, path: str, spec: bool = False, required: frozenset[str] = frozenset()) -> Module:
+def _is_handler(f: ast.AST) -> bool:
+    return isinstance(f, ast.FunctionDef) and any(
+        isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "handler" for d in f.decorator_list)
+
+
+def _parse_handler(f: ast.FunctionDef, spec: bool) -> Handler:
+    a = f.args
+    if a.vararg or a.kwarg or a.kwonlyargs or a.posonlyargs or a.defaults:
+        raise Unsupported(f, f"{f.name}: handlers take plain parameters only (no defaults, *args or keyword-only)")
+    if parts := unknown_parts(f):
+        raise Unsupported(f, f"{f.name}: handlers cannot have {', '.join(parts)}")
+    params = {}
+    for p in a.args:
+        if not isinstance(p.annotation, ast.Name) or p.annotation.id not in {*INT_TYPES, "bool", "bytes", "str"}:
+            raise Unsupported(f, f"{f.name}: parameter '{p.arg}' needs a type: str, bytes, bool, " + ", ".join(INT_TYPES))
+        params[p.arg] = p.annotation.id
+    if not (isinstance(f.returns, ast.Name) and f.returns.id in {*INT_TYPES, "bool", "bytes", "str", "tuple", "list", "dict"}
+            or isinstance(f.returns, ast.Constant) and f.returns.value is None):
+        raise Unsupported(f, f"{f.name}: the result needs a plain type such as str, bytes, tuple or None")
+    out = Handler(f, params)
+    if not spec:
+        if f.decorator_list:
+            raise Unsupported(f, f"{f.name}: a handler cannot have decorators")
+        return out
+    d = f.decorator_list[0]
+    if len(f.decorator_list) > 1 or not isinstance(d, ast.Call) or len(d.args) != 2 or any(k.arg != "returns" for k in d.keywords):
+        raise Unsupported(f, "expected only @handler(ID, text) or @handler(ID, text, returns=\"function\")")
+    out.id, out.text = _texts(ast.Call(d.func, d.args, []), d.args)
+    if not re.fullmatch(r"[A-Z][A-Z0-9-]*", out.id):
+        raise Unsupported(d, f"handler ID '{out.id}' must be capitals, digits and hyphens")
+    if d.keywords:
+        out.returns = _texts(ast.Call(d.func, [d.keywords[0].value], []), [d.keywords[0].value])
+    if [ast.unparse(x) for x in f.body] != ["..."]:
+        raise Unsupported(f, "the body of a function in a specification is just '...'")
+    return out
+
+
+def _plain_constant(node: ast.expr) -> Any:
+    """Text, number, tuple of those, or a dict from plain keys to those. None when it is something else."""
+    def plain(x: Any) -> bool:
+        return type(x) in (str, bytes, int, bool, float) or type(x) is tuple and all(map(plain, x))
+
+    try:
+        value = ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return None
+    if type(value) is dict:
+        return value if all(map(plain, value)) and all(map(plain, value.values())) else None
+    return value if plain(value) else None
+
+
+def _handler_helpers(tree: ast.Module, handlers: dict[str, Handler], verified: set[str]) -> dict[str, ast.FunctionDef]:
+    private = {s.name: s for s in tree.body if isinstance(s, ast.FunctionDef) and s.name.startswith("_") and s.name not in verified}
+    out: dict[str, ast.FunctionDef] = {}
+    todo: list[ast.AST] = [h.node for h in handlers.values()]
+    while todo:
+        for n in ast.walk(todo.pop()):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in private and n.func.id not in out:
+                out[n.func.id] = private[n.func.id]
+                todo.append(private[n.func.id])
+    return out
+
+
+def parse(source: bytes, path: str, spec: bool = False, required: frozenset[str] = frozenset(),
+          handlers: frozenset[str] = frozenset()) -> Module:
     """Raises SyntaxError or ValueError when the source cannot be parsed.
 
     Functions named in required are verified even without a contract or a pdc type.
+    Those named in handlers may use approved interfaces instead; see effects.py.
     """
     tree = ast.parse(source, path)
     errors: list[Unsupported] = []
@@ -234,10 +317,18 @@ def parse(source: bytes, path: str, spec: bool = False, required: frozenset[str]
             imported |= {x.name for x in n.names}
 
     functions: dict[str, Function] = {}
+    found: dict[str, Handler] = {}
     unverified: list[str] = []
     owned: set[ast.AST] = set()  # nodes in which contract names are legitimate
     for f in ast.walk(tree):
         if not isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if f in tree.body and isinstance(f, ast.FunctionDef) and (f.name in handlers or spec and _is_handler(f)):
+            owned.update(ast.walk(f))
+            try:
+                found[f.name] = _parse_handler(f, spec)
+            except Unsupported as e:
+                errors.append(e)
             continue
         used = set().union(*(_names(d) for d in f.decorator_list)) & CONTRACTS & imported
         annotations = [p.annotation for p in (*f.args.posonlyargs, *f.args.args, *f.args.kwonlyargs)]
@@ -281,7 +372,27 @@ def parse(source: bytes, path: str, spec: bool = False, required: frozenset[str]
             except Unsupported:
                 pass
 
-    if functions:
+    helpers = _handler_helpers(tree, found, set(functions))
+    texts: dict[str, Any] = {}
+    if found:
+        unverified = [n for n in unverified if n not in helpers]
+        for s in tree.body:
+            if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(t := s.targets[0], ast.Name) \
+                    and counts[t.id] == 1 and t.id not in constants and (value := _plain_constant(s.value)) is not None:
+                texts[t.id] = value
+        for name, node in helpers.items():
+            simple = all(p.annotation is None or isinstance(p.annotation, ast.Name) for p in node.args.args) and (
+                node.returns is None or isinstance(node.returns, (ast.Name, ast.Constant)))
+            a = node.args
+            if (not simple or node.decorator_list or unknown_parts(node) or a.vararg or a.kwarg or a.kwonlyargs
+                    or a.posonlyargs or a.defaults):
+                errors.append(Unsupported(node, f"{name}: functions used by handlers take plain parameters, "
+                                                "without defaults, decorators or computed annotations"))
+        for name in sorted(counts):
+            if counts[name] > (0 if hasattr(builtins, name) else 1):
+                errors.append(Unsupported(None, f"'{name}' is defined twice, or hides a builtin, in a file with handlers"))
+
+    if functions or found:
         if "*" in counts:
             errors.append(Unsupported(None, "star imports could replace verified names"))
         for name in sorted(counts):
@@ -292,4 +403,4 @@ def parse(source: bytes, path: str, spec: bool = False, required: frozenset[str]
                 if counts[name] > limit:
                     errors.append(Unsupported(None, f"'{name}' is redefined in this module, "
                                                     "so the proof would not describe what runs"))
-    return Module(tree, functions, constants, unverified, errors)
+    return Module(tree, functions, constants, unverified, errors, found, helpers, texts)

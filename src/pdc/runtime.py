@@ -87,6 +87,32 @@ def open_result(reason: str) -> Callable[[F], F]:
     return lambda fn: fn
 
 
+Fixed = Annotated[str, "Fixed"]  # interface files only: a text that the caller's code spells out
+
+
+def approved(text: str) -> Callable[[F], F]:
+    """Interface files only: handlers may call this function. The text says what it does."""
+    return lambda fn: fn
+
+
+def needs(condition: Callable[..., bool]) -> Callable[[F], F]:
+    """Interface files only: what callers must have checked, about the same values."""
+    return lambda fn: fn
+
+
+def comes_from(value: Any, function: Callable[..., Any]) -> bool:
+    """Only inside needs(...): the value is what the approved function returned."""
+    raise ContractError("comes_from is checked by PDC, not at run time")
+
+
+def handler(id: str, text: str, returns: str | None = None) -> Callable[[F], F]:
+    """Specification files only: a function that may use approved interfaces.
+
+    returns names the approved function that must have made the result.
+    """
+    return lambda fn: fn
+
+
 def verify(fn: F) -> F:
     """Verify a function that has no other contract."""
     return fn

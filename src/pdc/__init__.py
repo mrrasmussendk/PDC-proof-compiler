@@ -2,14 +2,19 @@
 
 from .runtime import (
     ContractError,
+    Fixed,
+    approved,
     case,
+    comes_from,
     decreases,
     ensures,
+    handler,
     i8,
     i16,
     i32,
     i64,
     invariant,
+    needs,
     open_result,
     requirement,
     requires,
@@ -26,5 +31,6 @@ __version__ = "0.1.0"
 __all__ = [
     "ContractError", "case", "decreases", "ensures", "invariant", "requires", "verify",
     "open_result", "requirement", "secret",
+    "Fixed", "approved", "comes_from", "handler", "needs",
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
 ]

@@ -45,6 +45,13 @@ def _show_requirements(result: Result) -> None:
     for id_, r in requirements(result).items():
         print(f"proved {id_}: {r['text']}\n       {r['property']}\n       {r['function']}, {r['result']}"
               + (f", secret: {', '.join(r['secrets'])}" if isinstance(r["secrets"], list) and r["secrets"] else ""))
+    for rel, found in result.handlers.items():
+        for name, h in found.items():
+            print(f"checked {h.id}: {h.text}\n       {rel}:{name} touches the outside world only through:")
+            for e in h.effects:
+                fixed = "".join(f"; {p} is always {' or '.join(map(repr, v)) if len(v) < 5 else f'one of {len(v)} fixed texts'}"
+                                for p, v in e.fixed.items())
+                print(f"       line {e.line}: {e.name}{_short(fixed)}{''.join(f'; established {n}' for n in e.needs)}")
     _show_tests(result)
     if result.spec:
         print(f"specification sha256:{result.spec.sha256}")
@@ -127,7 +134,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "spec":
             spec = load_spec(args.source, timeout_ms)
             _print(spec.problems)
+            for interface in spec.interfaces.values():
+                for f in interface.functions.values():
+                    print(f"approved {interface.name}.{f.name}({', '.join(f'{p}: {t}' for p, t in f.params.items())}): {f.text}")
+                    for lam in f.needs:
+                        print(f"    needs {ast.unparse(lam.body)}")
             for module in spec.modules.values():
+                for h in module.handlers.values():
+                    print(f"{h.id}: {h.text}\n    handler {h.node.name}({', '.join(h.params)})")
                 for fn in module.functions.values():
                     for r in fn.requirements:
                         print(f"{r.id}: {r.text}\n    {ast.unparse(r.property.body)}")

@@ -55,6 +55,56 @@ pdc check src --spec spec --base origin/main       # 2. does the agent's code do
 | A `@secret` decides a branch, loop, buffer index, shift amount or division | Which operations run would reveal it |
 | The change also edits the spec (with `--base`) | An implementer cannot move the goalposts |
 
+### Databases, files, commands and network
+
+Code that touches the outside world cannot be proved like arithmetic. PDC proves something narrower: that the agent's
+code reaches the outside **only through functions that people approved, and only in the approved way**. People write
+those functions, with the real library calls inside, in a file of the spec:
+
+```python
+# spec/gateway.py
+@approved("Read rows. Values go in `values`, never in the text of the query.")
+def query(sql: Fixed, values: tuple) -> list:
+    return _db.execute(sql, values).fetchall()
+
+@approved("Delete one invoice.")
+@needs(lambda user, invoice: may_delete(user, owner_of(invoice)))
+def delete_invoice(user: u64, invoice: u64) -> None: ...
+```
+
+and name the functions that may use them, called handlers:
+
+```python
+# spec/invoices.py
+@handler("INV-3", "Show the user's invoices, sorted as asked.", returns="page")
+def show(user: u64, search: str, sort: str) -> str: ...
+```
+
+| In the interface | What is checked for every way through a handler | Stops |
+| --- | --- | --- |
+| nothing else | No other function, method or import touches the outside | Hidden network calls, file access, commands |
+| `sql: Fixed` | The text is one of at most 64 that the code spells out; input can only choose between them | SQL, command and template injection, path traversal |
+| `@needs(... may_delete(user, owner_of(invoice)))` | That check returned true before the call, about the same user and the same invoice | Missing access checks |
+| `@needs(... comes_from(text, escape))` | The value is exactly what `escape` returned | Cross-site scripting |
+| `returns="page"` | The handler returns what `page` made, or a fixed text | Unescaped output |
+
+```
+invoices.py:15: [unchecked-access] delete: delete_invoice() needs may_delete(user, owner_of(invoice)), and that is not established on every way here
+invoices.py:21: [untrusted-text] show: 'sql' of query() must be one of a few texts written in the code, but depends on 'sort'
+```
+
+A check such as `may_delete` is itself specified and proved like any other function. A pass prints everything each handler
+can do, including every query text, and the manifest records it. See `examples/handlers`.
+
+The limits:
+
+- **What a handler returns or decides is not proved**, only how it uses the outside. It has no required tests either:
+  test handlers with ordinary tests.
+- **The interface files are trusted.** PDC scans them for dangerous patterns, but people must review them. They should
+  return plain data and must not change their arguments. A fixed query can still be the wrong query.
+- A check can be out of date by the time of the call. If that matters, let the approved function do both in one transaction.
+- Handlers use a small part of Python: no `try`, `with`, `while`, classes or changes to objects. Put those in the interface.
+
 ### Only the tests the code needs
 
 With `--spec` the gate also works out which unit tests the code requires. `pdc tests` shows them, with or without a spec:
@@ -204,6 +254,7 @@ a change cannot approve itself, provided that people and not agents can push to 
 - Termination is proved, but not a time or total memory limit: a loop over a `u64` range ends, in theory. Copies and
   slices are as large as their input allows.
 - Without `--spec`, files that are not Python are copied unchecked, except for S108 and S110. The summary lists them. With `--spec`, any file the specification does not name fails.
+- Handlers are checked by following the code, not by the solver, so there is no SMT-LIB proof file for them.
 - Unverified functions are only pattern-scanned. The summary and manifest list them.
 - "Secure" is not one theorem. PDC proves the properties listed above and what your contracts say, nothing else.
 - A proof is only as good as its contract, and it trusts PDC's model of Python, the solver(s) and CPython.

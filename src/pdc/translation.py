@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import ast
 
-from .module import Module, unknown_parts
+from .module import Function, Module, unknown_parts
 from .prover import is_docstring, loop_marker
 from .values import INT_TYPES
 
@@ -65,7 +65,7 @@ def _body(source: list[ast.stmt], output: list[ast.stmt], where: str) -> None:
 
 
 def _expected_guards(module: Module, name: str) -> list[ast.expr]:
-    fn = module.functions[name]
+    fn = module.functions.get(name) or module.handlers[name]
     tests = []
     for p, t in fn.params.items():
         text = f"type({p}) is not {t}"
@@ -73,19 +73,25 @@ def _expected_guards(module: Module, name: str) -> list[ast.expr]:
             lo, hi = INT_TYPES[t]
             text = f"type({p}) is not int or not ({lo} <= {p} <= {hi})"
         tests.append(ast.parse(text, mode="eval").body)
-    return [*tests, *(ast.UnaryOp(ast.Not(), lam.body) for lam in fn.requires)]
+    return [*tests, *(ast.UnaryOp(ast.Not(), lam.body) for lam in getattr(fn, "requires", ()))]
 
 
 def _function(module: Module, s: ast.FunctionDef, o: ast.FunctionDef) -> None:
     where = f"function {s.name}"
-    fn, a = module.functions[s.name], o.args
+    handler = module.handlers.get(s.name)
+    fn, a = handler or module.functions[s.name], o.args
     _need(not unknown_parts(s) and not unknown_parts(o), where)
     _need(o.name == s.name and not o.decorator_list, where)
     _need(not (a.vararg or a.kwarg or a.kwonlyargs or a.posonlyargs or a.defaults), where)
     _need([p.arg for p in a.args] == list(fn.params), where)
     for p in a.args:
         _annotation(p.annotation, fn.params[p.arg], where)
-    _annotation(o.returns, fn.returns, where)
+    if isinstance(fn, Function):
+        _annotation(o.returns, fn.returns, where)
+    elif isinstance(s.returns, ast.Name):
+        _annotation(o.returns, s.returns.id, where)
+    else:
+        _need(_same(s.returns, o.returns), where)
 
     source, output = list(s.body), list(o.body)
     if is_docstring(source[0]):
@@ -98,12 +104,15 @@ def _function(module: Module, s: ast.FunctionDef, o: ast.FunctionDef) -> None:
               and isinstance(e := r.exc, ast.Call) and isinstance(e.func, ast.Name)
               and e.func.id == "ValueError" and not e.keywords
               and len(e.args) == 1 and isinstance(e.args[0], ast.Constant), f"{where}, entry guards")
-    _body(source, output, where)
+    if handler:  # nothing in it was proved away, so nothing may be missing
+        _need(len(source) == len(output) and all(map(_same, source, output)), where)
+    else:
+        _body(source, output, where)
 
 
 def validate(module: Module, source: bytes, output: bytes) -> str | None:
     """Return why output is not a faithful compilation, or None if it is."""
-    if not module.functions:
+    if not module.functions and not module.handlers:
         return None if output == source else "unverified module was changed"
     try:
         out = list(ast.parse(output).body)
@@ -116,7 +125,7 @@ def validate(module: Module, source: bytes, output: bytes) -> str | None:
                 continue
             _need(bool(out), f"source line {s.lineno} is missing")
             o2 = out.pop(0)
-            if isinstance(s, ast.FunctionDef) and s.name in module.functions:
+            if isinstance(s, ast.FunctionDef) and s.name in module.functions.keys() | module.handlers.keys():
                 _need(isinstance(o2, ast.FunctionDef), f"function {s.name}")
                 assert isinstance(o2, ast.FunctionDef)
                 _function(module, s, o2)

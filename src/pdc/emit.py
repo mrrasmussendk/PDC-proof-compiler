@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import copy
 
-from .module import Function, Module
+from .module import Function, Handler, Module
 from .prover import is_docstring, loop_marker
 from .values import INT_TYPES
 
@@ -38,7 +38,7 @@ def _plain(annotation: ast.expr | None) -> ast.expr:
     return ast.Name("int" if annotation.id in INT_TYPES else annotation.id, ast.Load())
 
 
-def _guards(fn: Function) -> list[ast.stmt]:
+def _guards(fn: Function | Handler) -> list[ast.stmt]:
     lines = []
     for p, t in fn.params.items():
         if t not in INT_TYPES:
@@ -46,7 +46,7 @@ def _guards(fn: Function) -> list[ast.stmt]:
         else:
             lo, hi = INT_TYPES[t]
             lines.append((f"type({p}) is not int or not {lo} <= {p} <= {hi}", f"{p} must be {t}"))
-    for lam in fn.requires:
+    for lam in fn.requires if isinstance(fn, Function) else ():
         text = ast.unparse(lam.body)
         lines.append((f"not ({text})", f"requires {text}"))
     source = "\n".join(f"if {test}:\n    raise ValueError({f'{fn.name}: {message}'!r})" for test, message in lines)
@@ -55,7 +55,7 @@ def _guards(fn: Function) -> list[ast.stmt]:
 
 def emit(module: Module, source: bytes) -> bytes:
     """Return the compiled module. Modules with nothing verified are passed through unchanged."""
-    if not module.functions:
+    if not module.functions and not module.handlers:
         return source
     tree = copy.deepcopy(module.tree)
     for node in tree.body:
@@ -67,6 +67,13 @@ def emit(module: Module, source: bytes) -> bytes:
             doc = [node.body[0]] if is_docstring(node.body[0]) else []
             body = [r for s in node.body[len(doc):] if (r := Eraser().visit(s)) is not None]
             node.body = [*doc, *_guards(module.functions[node.name]), *body]
+        elif isinstance(node, ast.FunctionDef) and node.name in module.handlers:
+            for p in node.args.args:
+                p.annotation = _plain(p.annotation)
+            if isinstance(node.returns, ast.Name):
+                node.returns = _plain(node.returns)
+            start = 1 if is_docstring(node.body[0]) else 0
+            node.body[start:start] = _guards(module.handlers[node.name])
 
     used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     body = []

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 from dataclasses import asdict, dataclass, field
 from importlib.metadata import version
 from pathlib import Path
@@ -19,6 +20,7 @@ import z3
 
 from . import __version__
 from .diagnostics import Diagnostic
+from .effects import Checked, check_module, emit_interface
 from .emit import emit
 from .module import TRUSTED_BUILTINS, Case, Module, parse
 from .mutation import Strength, strength
@@ -27,7 +29,7 @@ from .prover import Report, prove_module
 from .required import Required, Unit, analyse, double_coverage, test_file
 from .replay import proof_file, replay, solvers, spec_proof_file
 from .security import Suppression, scan, scan_file
-from .spec import Spec, attach, conform, extra_code, load
+from .spec import Spec, attach, conform, dotted, extra_code, load, shadowed
 from .translation import validate
 
 MANIFEST = "pdc-manifest.json"
@@ -66,6 +68,7 @@ class Result:
     outputs: dict[str, bytes] = field(default_factory=dict)
     sources: dict[str, bytes] = field(default_factory=dict)
     spec: Spec | None = None
+    handlers: dict[str, dict[str, Checked]] = field(default_factory=dict)
     required: dict[str, Required] = field(default_factory=dict)
     modules: dict[str, Module] = field(default_factory=dict)
     unchecked: list[str] = field(default_factory=list)  # files that are not Python
@@ -167,12 +170,12 @@ def _runs(output: bytes, shown: str) -> str | None:
 
 def _hidden_by_submodules(rel: str, files: list[str], module: Module) -> list[str]:
     """Importing package.name sets the global 'name' of the package, whatever was there before."""
-    if not rel.endswith("/__init__.py") and rel != "__init__.py" or not module.functions:
+    if not rel.endswith("/__init__.py") and rel != "__init__.py" or not (module.functions or module.handlers):
         return []
     package = rel.removesuffix("__init__.py")
     submodules = {f.removeprefix(package).split("/")[0].split(".")[0] for f in files if f.startswith(package)}
     used = {n.id for n in ast.walk(module.tree) if isinstance(n, ast.Name)}
-    return sorted(submodules & (used | module.functions.keys() | module.constants.keys() | TRUSTED_BUILTINS))
+    return sorted(submodules & (used | module.functions.keys() | module.handlers.keys() | module.helpers.keys() | module.constants.keys() | TRUSTED_BUILTINS))
 
 
 def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000,
@@ -190,12 +193,23 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
         result.diagnostics += spec.problems
         result.diagnostics += [Diagnostic((root / rel).as_posix(), 1, "spec", "required by the specification, but missing")
                                for rel in sorted(spec.modules.keys() - set(files))]
+        result.diagnostics += [Diagnostic((root / rel).as_posix(), 1, "spec", message)
+                               for rel, message in shadowed(spec, files)]
+        result.suppressions += spec.suppressions
+        for interface in spec.interfaces.values():
+            result.sources[interface.rel] = spec.contents[interface.rel]
+            output = result.outputs[interface.rel] = emit_interface(interface)
+            if (problem := _runs(output, interface.rel)) is not None:
+                result.diagnostics.append(Diagnostic((spec.root / interface.rel).as_posix(), 1, "translation", problem))
     for rel in files:
         shown = (root / rel).as_posix()
         data = result.sources[rel] = (root / rel).read_bytes()
         if (unsafe := scan_file(rel, data)) is not None:
             result.diagnostics.append(Diagnostic(shown, 1, *unsafe))
-        if spec and rel not in spec.modules and (data or not rel.endswith("__init__.py")):
+        # Even an empty package can replace a library that an interface imports.
+        own_package = rel.endswith("__init__.py") and spec is not None and (not spec.interfaces or any(
+            r.startswith(rel.removesuffix("__init__.py")) for r in spec.contents))
+        if spec and rel not in spec.modules and (data or not own_package):
             result.diagnostics.append(Diagnostic(shown, 1, "beyond-spec", "no specification names this file"))
         if not rel.endswith(".py"):
             result.unchecked.append(rel)
@@ -203,12 +217,13 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
             continue
         try:
             wanted = spec.modules[rel].functions if spec and rel in spec.modules else {}
-            module = parse(data, shown, required=frozenset(wanted))
-        except (SyntaxError, ValueError, RecursionError) as e:
+            handlers = spec.modules[rel].handlers if spec and rel in spec.modules else {}
+            module = parse(data, shown, required=frozenset(wanted), handlers=frozenset(handlers))
+            found, suppressed = scan(data, module.tree, shown, bool(module.functions or module.handlers))
+        except (SyntaxError, ValueError, RecursionError, tokenize.TokenError) as e:
             result.diagnostics.append(Diagnostic(shown, getattr(e, "lineno", None) or 1, "syntax", str(e)))
             continue
         modules[rel] = module
-        found, suppressed = scan(data, module.tree, shown, bool(module.functions))
         result.diagnostics += found
         result.suppressions += suppressed
         result.diagnostics += [Diagnostic(shown, e.line or 1, "unsupported", e.message) for e in module.errors]
@@ -216,6 +231,10 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
                                           "of that name in this package") for name in _hidden_by_submodules(rel, files, module)]
         if spec:
             result.diagnostics += attach(spec, rel, module, shown)
+            if handlers:
+                result.handlers[rel], problems = check_module(
+                    module, spec.modules[rel], spec.interfaces, {dotted(r): m for r, m in spec.modules.items()})
+                result.diagnostics += [Diagnostic(shown, p.line, p.rule, p.message) for p in problems]
         for report in prove_module(module, timeout_ms):
             result.diagnostics += [Diagnostic(shown, f.line, f.rule, f"{report.name}: {f.message}")
                                    for f in report.failures]
@@ -245,8 +264,12 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
             result.unverified[rel] = module.unverified
         result.outputs[rel] = b""
         if not module.errors:
-            output = result.outputs[rel] = emit(module, data)
-            if (problem := validate(module, data, output) or _runs(output, shown)) is not None:
+            try:
+                output = result.outputs[rel] = emit(module, data)
+                problem = validate(module, data, output) or _runs(output, shown)
+            except (RecursionError, ValueError) as e:
+                problem = f"cannot be compiled: {e}"
+            if problem is not None:
                 result.diagnostics.append(Diagnostic(shown, 1, "translation", problem))
 
     if base is not None:
@@ -259,7 +282,8 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
         allowed: dict[str, list[Suppression]] = {}
         shown_as = {(root / rel).as_posix(): rel for rel in files}
         for s in result.suppressions:
-            allowed.setdefault(shown_as[s.path], []).append(s)
+            if s.path in shown_as:  # those of interfaces belong to the specification
+                allowed.setdefault(shown_as[s.path], []).append(s)
         result.base = before.commit
         result.protected, weaker, result.approved = compare(
             before, modules, allowed, {rel: path for path, rel in shown_as.items()}, root, timeout_ms)
@@ -337,11 +361,6 @@ def requirements(result: Result) -> dict[str, dict[str, object]]:
         for fn in module.functions.values() for r in fn.requirements}
 
 
-def dotted(rel: str) -> str:
-    parts = list(Path(rel).with_suffix("").parts)
-    return ".".join(parts[:-1] if parts[-1] == "__init__" and len(parts) > 1 else parts)
-
-
 def required_tests(result: Result) -> str:
     ids = {(dotted(rel), fn.name): ", ".join(r.id for r in fn.requirements)
            for rel, module in (result.spec.modules if result.spec else {}).items() for fn in module.functions.values()}
@@ -363,6 +382,10 @@ def manifest(result: Result, root: Path, strict: bool, cross_check: bool = False
         "cross_checked_with": f"cvc5 {version('cvc5')}" if cross_check else None,
         "spec_sha256": result.spec.sha256 if result.spec else None,
         "requirements": requirements(result),
+        "interfaces": {rel: {name: f.text for name, f in i.functions.items()}
+                       for i in (result.spec.interfaces.values() if result.spec else ()) for rel in [i.rel]},
+        "handlers": {f"{rel}:{name}": {"id": h.id, "text": h.text, "effects": [asdict(e) for e in h.effects]}
+                     for rel, found in result.handlers.items() for name, h in found.items()},
         "tests": {f"{rel}:{u.name}": {
             "required": len(u.tests), "unneeded": len(u.unneeded), "bugs_caught": u.caught,
             "bugs_harmless": u.harmless, "bugs_missed": len(u.missed), "unconfirmed": u.unconfirmed,
