@@ -55,27 +55,38 @@ pdc check src --spec spec --base origin/main       # 2. does the agent's code do
 | A `@secret` decides a branch, loop, buffer index, shift amount or division | Which operations run would reveal it |
 | The change also edits the spec (with `--base`) | An implementer cannot move the goalposts |
 
-### Every path, and only the tests it needs
+### Only the tests the code needs
 
-With `--spec` the gate also follows every path from each required function through the functions it calls:
+With `--spec` the gate also works out which unit tests the code requires. `pdc tests` shows them, with or without a spec:
 
 ```
-$ pdc paths src --spec spec -o tests/test_required.py
-heartbeat.py:respond (no other paths exist)
-  1. line 9: too short or other type is false; line 12: size > len(request) is false; loop is entered
-     respond(b'\x01\x00\x02hi') == b'\x02\x00\x02hi'  [specification or code]
-  4. ... loop is skipped
-     respond(b'\x01\x00\x00\x00') == b'\x02\x00\x00'  [added by PDC]
+$ pdc tests src --spec spec -o tests/test_required.py
+access.py:tag_matches: 2 test(s), 0 of them made by PDC; planted bugs: 5 caught, 0 proved harmless, 0 missed
+  1. tag_matches(7, 7) == True
+     'expected ^ given == 0' is true; catches: 'expected ^ given == 0' became 'expected ^ given != 0'; ...
+  2. tag_matches(7, 5) == False
+     'expected ^ given == 0' is false; catches: always returns True
+double coverage score 0.00: 0 of 0 test(s) outside the specification can go; 0 planted bug(s) missed
 ```
 
-- Each path gets exactly one unit test. PDC takes it from the examples or finds an input itself, runs it, and runs
-  it again on the compiled code. `-o` writes those tests, and only those, as a pytest file.
-- A branch that no input can reach fails as `dead-code`. A `@case` in the code that repeats a tested path fails as
-  `unneeded-test`; examples in the spec belong to people and are only counted.
-- A branch for which no input is found fails as `untested-path`.
+A test is required only if it is the only one that checks something: a condition being true or false; an ordering
+comparison just below, at, or just above its boundary; a loop running zero times, once, or more often; or a planted
+bug. PDC takes tests from the examples, makes the missing ones, and runs all of them on the compiled code. `-o`
+writes exactly those tests as a pytest file.
 
-A path is the set of branch directions a call takes; loops count as skipped or entered. `a or b` is one condition.
-The tests document and double-check the behaviour. That it is right for *all* inputs comes from the proof.
+- **Each function is tested on its own.** Helpers are represented by their proved contracts, so tests add up along a
+  call chain instead of multiplying.
+- **Double coverage score**: the share of tests outside the spec that could be deleted without losing anything they
+  check. 0 means that each one is needed. Read it together with the number of missed bugs: deleting good tests
+  lowers the first and raises the second.
+- **What fails with a spec**: a `@case` in the code that other tests make redundant (`unneeded-test`), a condition that
+  no input can make true or false (`dead-code`), and one for which no input was found (`untested`; add a `@case`).
+  Examples in the spec belong to people: they always stay and are not scored. Without a spec, redundant cases are
+  only reported.
+
+The score covers `@case` examples of proved functions, not other test files. "Redundant" means relative to the checks
+above. This is safe because the proof already covers every input. Do not prune tests of unproved code this way: there,
+let C-Lean's mutation testing decide.
 
 Together, for a spec without `@open_result`, this means the code returns exactly the specified result for every
 allowed input: no input exists on which it does something else. The manifest lists each requirement with its

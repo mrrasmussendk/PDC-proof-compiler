@@ -106,7 +106,9 @@ class Prover:
                  names: Names | None = None):
         self.module, self.fn, self.timeout_ms, self.stop_at_first = module, fn, timeout_ms, stop_at_first
         self.returns: list[tuple[State, Value]] = []
-        self.explore: dict[int, str] | None = None  # set by paths.py: id(branch node) -> name
+        # Set by required.py: how many calls to walk through before giving up. 0 relies on contracts instead.
+        self.explore: int | None = None
+        self.example: list[str] | None = None  # inputs of the last counterexample
         self.report = Report(fn.name, fn.node.lineno)
         self.types: dict[str, str] = dict(fn.params)
         self.entry: dict[str, Value] = {}
@@ -134,7 +136,7 @@ class Prover:
         """A model of a satisfiable solver, with short buffers when there is one."""
         model = solver.model()
         lengths = [v.length for v in self.entry.values() if isinstance(v, BytesV)]
-        for limit in (4, 16, 64) if lengths else ():
+        for limit in (4, 16, 64, 512) if lengths else ():
             solver.push()
             solver.add(*(V.compare("<=", n, V.const(limit)) for n in lengths))
             if solver.check() == z3.sat:
@@ -150,7 +152,9 @@ class Prover:
                 self.report.proved += 1
                 self.export(f"line {self.line} [{rule}] not: {message}", *st.facts, z3.Not(goal))
             elif answer == z3.sat:
-                self.fail(rule, message + self.counterexample(self.small_example(solver), st))
+                model = self.small_example(solver)
+                self.example = self.shown_inputs(model)
+                self.fail(rule, message + self.counterexample(model, st))
             else:
                 self.fail(rule, f"{message}: undecided ({solver.reason_unknown()}); "
                                 "simplify the contract or raise --timeout")
@@ -163,15 +167,18 @@ class Prover:
         self.report.queries.append((title, self.names.logic, original.sexpr()))
 
     @staticmethod
-    def show(model: Any, v: Value) -> str:
+    def show(model: Any, v: Value, longest: int = 64) -> str:
         if isinstance(v, IntV):
             return str(model.eval(v.expr, model_completion=True).as_signed_long())
         if isinstance(v, BytesV):
             length = model.eval(v.length.expr, model_completion=True).as_signed_long()
             shown = bytes(model.eval(v.read(V.const(i)).expr, model_completion=True).as_long()
-                          for i in range(max(0, min(length, 64))))
-            return repr(shown) if length <= 64 else f"<{length} bytes starting {shown[:8]!r}>"
+                          for i in range(max(0, min(length, longest))))
+            return repr(shown) if length <= longest else f"<{length} bytes starting {shown[:8]!r}>"
         return str(z3.is_true(model.eval(v, model_completion=True)))
+
+    def shown_inputs(self, model: Any) -> list[str]:
+        return [self.show(model, v, 512) for v in self.entry.values()]
 
     def inputs(self, model: Any) -> str:
         return ", ".join(f"{k}={self.show(model, v)}" for k, v in self.entry.items()) or "any call"
@@ -290,27 +297,31 @@ class Prover:
             st.facts.append(z3.Implies(guard, z3.And(*learned)))
         return v
 
-    def mark(self, st: State, node: ast.AST, taken: Any) -> None:
-        """When exploring, remember which way a branch went."""
-        if self.explore is not None and (name := self.explore.get(id(node))):
-            for way, went in (("+", taken), ("-", z3.Not(taken))):
-                st.env[f"#{name}{way}"] = z3.Or(st.env[f"#{name}{way}"], went)
+    def mark(self, st: State, node: ast.AST, ways: dict[str, Any]) -> None:
+        """When exploring, remember what a condition or loop did. required.py names the nodes."""
+        for way, happened in ways.items():
+            if (k := f"#{getattr(node, 'pdc_name', '')}|{way}") in st.env:
+                st.env[k] = z3.Or(st.env[k], happened)
 
-    def loop_marks(self, before: State, head: State, s: ast.stmt, entered: Any) -> None:
+    def loop_marks(self, before: State, head: State, s: ast.While | ast.For, entered: Any, once: Any) -> None:
         """Earlier rounds of a loop may have gone any way inside it."""
         if self.explore is None:
             return
-        self.mark(head, s, entered)
-        inside = {self.explore[id(n)] for n in ast.walk(s) if id(n) in self.explore and n is not s}
-        todo = [n.func.id for n in ast.walk(s) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+        # A return in the body can end the loop in any round.
+        once = z3.Or(once, z3.Bool(self.unused("stops"))) if any(isinstance(n, ast.Return) for n in ast.walk(s)) else once
+        more = z3.Or(z3.Not(once), z3.Bool(self.unused("again")))
+        self.mark(head, s, {"none": z3.Not(entered), "once": z3.And(entered, once), "more": z3.And(entered, more)})
+        todo: list[ast.AST] = [n for n in ast.walk(s) if n is not s]
+        inside, walked = set(), set()
         while todo:
-            if (callee := self.module.functions.get(todo.pop())) is not None:
-                inside |= {self.explore[id(n)] for n in ast.walk(callee.node) if id(n) in self.explore}
-                todo += [n.func.id for n in ast.walk(callee.node)
-                         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
-        for name in inside:
-            for way in "+-":
-                k = f"#{name}{way}"
+            n = todo.pop()
+            inside.add(getattr(n, "pdc_name", None))
+            if self.explore and isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id not in walked:
+                walked.add(n.func.id)
+                if (callee := self.module.functions.get(n.func.id)) is not None:
+                    todo += ast.walk(callee.node)
+        for k in head.env:
+            if k[0] == "#" and k[1:].split("|")[0] in inside:
                 head.env[k] = z3.Or(before.env[k], z3.And(entered, z3.Bool(self.unused("earlier"))))
 
     def enter(self, st: State, callee: Function, args: dict[str, Value]) -> Value:
@@ -349,7 +360,13 @@ class Prover:
         if not self.in_contract:
             self.line = e.lineno
         try:
-            return self._eval(st, e)
+            v = self._eval(st, e)
+            if self.explore is not None and hasattr(e, "pdc_name"):
+                c = v
+                if not z3.is_bool(v):
+                    c = V.compare("!=", v.length if isinstance(v, BytesV) else v, V.const(0))
+                self.mark(st, e, {"true": c, "false": z3.Not(c)})
+            return v
         except Unsupported as u:
             u.line = u.line or e.lineno
             raise
@@ -380,7 +397,6 @@ class Prover:
                 return self.compare(st, e)
             case ast.IfExp():
                 c = self.truth(st, e.test)
-                self.mark(st, e, c)
                 a = self.under(st, c, lambda: self.eval(st, e.body))
                 b = self.under(st, z3.Not(c), lambda: self.eval(st, e.orelse))
                 merged = self.merge(c, a, b)
@@ -480,6 +496,9 @@ class Prover:
                 raise Unsupported(e, f"comparison {type(op).__name__} is outside the verified subset")
             if isinstance(a, IntV) and isinstance(b, IntV):
                 parts.append(V.compare(symbol, a, b))
+                if self.explore is not None and hasattr(e, "pdc_name"):
+                    self.mark(st, e, {way: V.compare("==", a, V.add(b, V.const(d)))
+                                      for way, d in (("below", -1), ("equal", 0), ("above", 1))})
             elif symbol in ("==", "!=") and (kind(a) == kind(b) or {kind(a), kind(b)} <= BUFFERS):
                 same = self.equal(a, b)
                 parts.append(same if symbol == "==" else z3.Not(same))
@@ -539,7 +558,10 @@ class Prover:
         for lam in callee.requires:
             goal = self.contract(st, lam, args_env, assume=True)
             self.prove(st, goal, "precondition", f"precondition of {name}() may not hold")
-        if self.explore is not None:
+        if self.explore:
+            self.explore -= 1
+            if not self.explore:
+                raise Unsupported(e, "too many calls to walk through")
             return self.enter(st, callee, args_env)
         result = self.fresh(st, name, callee.returns)
         st.abstracted = True
@@ -660,7 +682,6 @@ class Prover:
 
     def if_(self, st: State, s: ast.If) -> State | None:
         c = self.truth(st, s.test)
-        self.mark(st, s, c)
         n = len(st.facts)
         a = self.block(st.fork(c), s.body)
         b = self.block(st.fork(z3.Not(c)), s.orelse)
@@ -719,7 +740,7 @@ class Prover:
         entered = z3.BoolVal(True)
         if self.explore is not None:
             entered = self.truth(st.fork(entered), s.test)
-            self.loop_marks(st, head, s, entered)
+            self.loop_marks(st, head, s, entered, z3.Bool(self.unused("once")))
         self.assuming += 1
         self.invariants(head, invariants, "")
         self.assuming -= 1
@@ -755,7 +776,8 @@ class Prover:
         self.invariants(entry, invariants, "on entry")
         st = State(st.env, entry.facts, entry.abstracted)
         head = self.havoc(st, body)
-        self.loop_marks(st, head, s, V.compare("<", start, stop))
+        self.loop_marks(st, head, s, V.compare("<", start, stop),
+                        V.compare("==", stop, V.add(start, V.const(1))))
         index, in_bounds = V.fresh(self.unused(i), start.lo, max(start.hi, stop.hi))
         head.facts += [in_bounds, V.compare(">=", index, start),
                        z3.Or(V.compare("<=", index, stop), V.compare("==", index, start))]

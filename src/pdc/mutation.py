@@ -119,7 +119,7 @@ def ambiguity(module: Module, fn: Function, timeout_ms: int, proof: Report | Non
     return f"for {p.inputs(model)} the contract allows both {first} and {second}"
 
 
-def _difference(before: Prover, after: Prover) -> str | None:
+def difference(before: Prover, after: Prover) -> str | None:
     """Compare every pair of paths of two loop-free, call-free versions.
 
     Returns "" when they always agree, an example when they do not, None when unknown.
@@ -158,7 +158,7 @@ def strength(module: Module, fn: Function, timeout_ms: int) -> Strength:
             else:
                 out.caught += 1
             continue
-        example = "" if unclear is None else _difference(original, prover)
+        example = "" if unclear is None else difference(original, prover)
         if example == "":
             out.harmless += 1
         else:

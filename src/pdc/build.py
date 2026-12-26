@@ -22,9 +22,9 @@ from .diagnostics import Diagnostic
 from .emit import emit
 from .module import TRUSTED_BUILTINS, Case, Module, parse
 from .mutation import Strength, strength
-from .paths import Entry, Paths, analyse, test_file
 from .protection import BaseError, compare, read_base
 from .prover import Report, prove_module
+from .required import Required, Unit, analyse, double_coverage, test_file
 from .replay import proof_file, replay, solvers, spec_proof_file
 from .security import Suppression, scan, scan_file
 from .spec import Spec, attach, conform, extra_code, load
@@ -66,7 +66,7 @@ class Result:
     outputs: dict[str, bytes] = field(default_factory=dict)
     sources: dict[str, bytes] = field(default_factory=dict)
     spec: Spec | None = None
-    paths: dict[str, Paths] = field(default_factory=dict)
+    required: dict[str, Required] = field(default_factory=dict)
     modules: dict[str, Module] = field(default_factory=dict)
     unchecked: list[str] = field(default_factory=list)  # files that are not Python
     base: str | None = None  # commit whose contracts were protected
@@ -177,7 +177,7 @@ def _hidden_by_submodules(rel: str, files: list[str], module: Module) -> list[st
 
 def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000,
                  case_timeout_s: int = 60, cross_check: bool = False,
-                 base: str | None = None, spec_path: Path | None = None) -> Result:
+                 base: str | None = None, spec_path: Path | None = None, tests: bool = False) -> Result:
     require_solvers(cross_check)
     root, files = collect(target)
     result = Result()
@@ -266,29 +266,28 @@ def compile_tree(target: Path, *, strict: bool = False, timeout_ms: int = 10_000
         result.diagnostics += weaker
 
     result.modules = modules
-    if spec and result.ok:
+    if (spec or tests) and result.ok:
         for rel, module in modules.items():
-            entries = list(spec.modules[rel].functions) if rel in spec.modules else []
-            paths = result.paths[rel] = analyse(module, entries)
+            wanted_here = spec.modules[rel].functions if spec and rel in spec.modules else {}
+            owner = {id(c) for fn in wanted_here.values() for c in fn.cases}
+            required = result.required[rel] = analyse(module, list(wanted_here if spec else module.functions), owner)
             shown = (root / rel).as_posix()
-            result.diagnostics += [Diagnostic(shown, line, "dead-code", m) for line, m in paths.dead]
-            result.diagnostics += [Diagnostic(shown, line, "untested-path", m) for line, m in paths.unresolved]
-            for entry in paths.entries:
-                own = {id(c) for c in module.functions[entry.name].cases} - {
-                    id(c) for c in spec.modules[rel].functions[entry.name].cases}
+            result.diagnostics += [Diagnostic(shown, line, "dead-code", m) for line, m in required.dead]
+            result.diagnostics += [Diagnostic(shown, line, "untested", m) for line, m in required.untested]
+            if spec:  # without one, repeated tests are reported but do not fail
                 result.diagnostics += [
-                    Diagnostic(shown, c.line, "unneeded-test", f"{entry.name}: this @case takes a path that already "
-                               "has a test") for c in entry.unneeded if id(c) in own]
+                    Diagnostic(shown, c.line, "unneeded-test", f"{unit.name}: other tests already check everything "
+                               "that this @case checks") for unit in required.units for c in unit.unneeded]
 
     # Code runs only after everything has been proved and scanned.
     if result.ok:
         with tempfile.TemporaryDirectory() as tmp:
             write(result.outputs, Path(tmp))
             for rel, module in modules.items():
-                if rel in result.paths:  # one test per path, also against the compiled code
-                    for entry in result.paths[rel].entries:
-                        fn = module.functions[entry.name]
-                        fn.cases += [Case(fn.node.lineno, t.args, t.result) for t in entry.tests if t.line is None]
+                if rel in result.required:  # the tests PDC made also run against the compiled code
+                    for unit in result.required[rel].units:
+                        fn = module.functions[unit.name]
+                        fn.cases += [Case(fn.node.lineno, t.args, t.result) for t in unit.tests if t.case is None]
                 passed, failures = run_cases(Path(tmp), rel, module, (root / rel).as_posix(), case_timeout_s)
                 result.cases += passed
                 result.diagnostics += failures
@@ -346,11 +345,11 @@ def dotted(rel: str) -> str:
 def required_tests(result: Result) -> str:
     ids = {(dotted(rel), fn.name): ", ".join(r.id for r in fn.requirements)
            for rel, module in (result.spec.modules if result.spec else {}).items() for fn in module.functions.values()}
-    return test_file({dotted(rel): (result.modules[rel], p) for rel, p in result.paths.items() if p.entries}, ids)
+    return test_file({dotted(rel): (result.modules[rel], r) for rel, r in result.required.items() if r.units}, ids)
 
 
-def path_entries(result: Result) -> list[tuple[str, Entry]]:
-    return [(rel, entry) for rel, p in result.paths.items() for entry in p.entries]
+def units(result: Result) -> list[tuple[str, Unit]]:
+    return [(rel, unit) for rel, r in result.required.items() for unit in r.units]
 
 
 def manifest(result: Result, root: Path, strict: bool, cross_check: bool = False) -> bytes:
@@ -364,8 +363,11 @@ def manifest(result: Result, root: Path, strict: bool, cross_check: bool = False
         "cross_checked_with": f"cvc5 {version('cvc5')}" if cross_check else None,
         "spec_sha256": result.spec.sha256 if result.spec else None,
         "requirements": requirements(result),
-        "paths": {f"{rel}:{e.name}": {"tested": len(e.tests), "proved_complete": e.complete}
-                  for rel, e in path_entries(result)},
+        "tests": {f"{rel}:{u.name}": {
+            "required": len(u.tests), "unneeded": len(u.unneeded), "bugs_caught": u.caught,
+            "bugs_harmless": u.harmless, "bugs_missed": len(u.missed), "unconfirmed": u.unconfirmed,
+        } for rel, u in units(result)},
+        "double_coverage": round(double_coverage([u for _, u in units(result)]), 4) if result.required else None,
         "contracts_protected_since": result.base,
         "contract_changes_approved": result.approved,
         "files_not_checked": result.unchecked,

@@ -9,9 +9,9 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .build import Result, UsageError, audit, compile_tree, load_spec, measure_strength, path_entries, publish, required_tests, requirements
+from .build import Result, UsageError, audit, compile_tree, load_spec, measure_strength, publish, required_tests, requirements, units
 from .diagnostics import Diagnostic
-from .paths import explain
+from .required import double_coverage, reason
 
 
 def _escape(text: str, prop: bool = False) -> str:
@@ -45,11 +45,38 @@ def _show_requirements(result: Result) -> None:
     for id_, r in requirements(result).items():
         print(f"proved {id_}: {r['text']}\n       {r['property']}\n       {r['function']}, {r['result']}"
               + (f", secret: {', '.join(r['secrets'])}" if isinstance(r["secrets"], list) and r["secrets"] else ""))
-    for rel, entry in path_entries(result):
-        print(f"{rel}:{entry.name}: {len(entry.tests)} path(s), each run once"
-              + (", proved that there are no others" if entry.complete else ""))
+    _show_tests(result)
     if result.spec:
         print(f"specification sha256:{result.spec.sha256}")
+
+
+def _short(text: str) -> str:
+    return text if len(text) <= 200 else f"{text[:200]}... ({len(text)} characters)"
+
+
+def _show_tests(result: Result, every: bool = False) -> None:
+    for rel, u in units(result):
+        made = sum(t.case is None for t in u.tests)
+        print(f"{rel}:{u.name}: {len(u.tests)} test(s), {made} of them made by PDC; planted bugs: {u.caught} caught, "
+              f"{u.harmless} proved harmless, {len(u.missed)} missed")
+        for number, t in enumerate(u.tests, 1) if every else ():
+            call = f"{u.name}({', '.join(map(repr, t.args))}) == {t.result!r}"
+            print(f"  {number}. {_short(call)}"
+                  f"{'' if t.case else '  [made by PDC]'}\n     {reason(t)}")
+        for c in u.unneeded if every else ():
+            print(f"  not needed: the case on line {c.line}, {u.name}({', '.join(map(repr, c.args))})")
+        for line, what in u.missed if every else ():
+            print(f"  missed: line {line}: {what}")
+        for what in u.unconfirmed if every else ():
+            print(f"  not confirmed, perhaps impossible: {what}")
+    for rel, r in result.required.items():
+        if r.not_searched:
+            print(f"{rel}: too large to search for dead code from {', '.join(r.not_searched)}")
+    if result.required:
+        found = [u for _, u in units(result)]
+        print(f"double coverage score {double_coverage(found):.2f}: {sum(len(u.unneeded) for u in found)} of "
+              f"{sum(u.judged for u in found)} test(s) outside the specification can go; "
+              f"{sum(len(u.missed) for u in found)} planted bug(s) missed")
 
 
 def _positive(text: str) -> float:
@@ -76,15 +103,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("artifact", type=Path)
     p_spec = commands.add_parser("spec", help="check a specification before anyone implements it")
     p_spec.add_argument("source", type=Path, help="specification file or folder")
-    t = commands.add_parser("paths", help="list every path through the system and write the tests they require")
+    t = commands.add_parser("tests", help="find the tests the code requires, and those it does not")
     t.add_argument("source", type=Path, help="file or import root")
-    t.add_argument("--spec", type=Path, required=True, help="specification of the source")
+    t.add_argument("--spec", type=Path, help="specification of the source; its examples are always kept")
     t.add_argument("-o", "--output", type=Path, help="pytest file to write")
     m = commands.add_parser("mutate", help="find contracts too weak to notice a bug")
     m.add_argument("source", type=Path, help="file or import root")
     p.add_argument("--replay", action="store_true", help="solve every shipped proof obligation again")
     for name, p in commands.choices.items():
-        if name not in ("mutate", "spec", "paths"):
+        if name not in ("mutate", "spec", "tests"):
             p.add_argument("--cross-check", action="store_true", help="every obligation must also hold in cvc5")
         p.add_argument("--timeout", type=_positive, default=10, help="solver seconds per obligation (default 10)")
     args = parser.parse_args(argv)
@@ -110,23 +137,16 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"    {fn.name}: more than one result is accepted: {fn.open_result}")
             print("SPECIFICATION HAS GAPS" if spec.problems else f"SPECIFICATION OK  sha256:{spec.sha256}")
             return 1 if spec.problems else 0
-        if args.command == "paths":
-            result = compile_tree(args.source, timeout_ms=timeout_ms, spec_path=args.spec)
+        if args.command == "tests":
+            result = compile_tree(args.source, timeout_ms=timeout_ms, spec_path=args.spec, tests=True)
             _print(result.diagnostics)
-            for rel, entry in path_entries(result):
-                print(f"{rel}:{entry.name}" + (" (no other paths exist)" if entry.complete else ""))
-                for number, test in enumerate(entry.tests, 1):
-                    origin = "specification or code" if test.line else "added by PDC"
-                    print(f"  {number}. {explain(result.modules[rel], test.path)}\n"
-                          f"     {entry.name}({', '.join(map(repr, test.args))}) == {test.result!r}  [{origin}]")
-                if entry.unneeded:
-                    print(f"  {len(entry.unneeded)} further example(s) repeat one of these paths")
+            _show_tests(result, every=True)
             if not result.ok:
                 print("GATE FAILED, no tests written")
                 return 1
             if args.output:
                 first = args.output.read_text().splitlines()[:1] if args.output.exists() else []
-                if first and "Written by `pdc paths`" not in first[0]:
+                if first and "Written by `pdc tests`" not in first[0]:
                     raise UsageError(f"{args.output} was not written by pdc; refusing to replace it")
                 args.output.write_text(required_tests(result))
                 print(f"wrote {args.output}")
