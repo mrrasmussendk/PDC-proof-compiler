@@ -44,10 +44,14 @@ def _show(result: Result) -> None:
 def _show_requirements(result: Result) -> None:
     for id_, r in requirements(result).items():
         print(f"proved {id_}: {r['text']}\n       {r['property']}\n       {r['function']}, {r['result']}"
-              + (f", secret: {', '.join(r['secrets'])}" if isinstance(r["secrets"], list) and r["secrets"] else ""))
+              + (f", secret: {', '.join(r['secrets'])}" if isinstance(r["secrets"], list) and r["secrets"] else "")
+              + (f", which it reveals: {r['reveals']}" if r["reveals"] else "")
+              + (f", work at most {' and '.join(r['cost'])}" if isinstance(r["cost"], list) and r["cost"] else ""))
     for rel, found in result.handlers.items():
         for name, h in found.items():
             print(f"checked {h.id}: {h.text}\n       {rel}:{name} touches the outside world only through:")
+            if kept := [x for x in h.secrets if x != "result"]:
+                print(f"       tells nothing about {', '.join(kept)}, except what is accepted in the specification")
             for e in h.effects:
                 fixed = "".join(f"; {p} is always {' or '.join(map(repr, v)) if len(v) < 5 else f'one of {len(v)} fixed texts'}"
                                 for p, v in e.fixed.items())
@@ -137,16 +141,25 @@ def main(argv: list[str] | None = None) -> int:
             for interface in spec.interfaces.values():
                 for f in interface.functions.values():
                     print(f"approved {interface.name}.{f.name}({', '.join(f'{p}: {t}' for p, t in f.params.items())}): {f.text}")
+                    if given := sorted(f.secrets - {"result"}):
+                        print(f"    may be given secrets in {', '.join(given)}")
+                    if "result" in f.secrets:
+                        print("    its result is secret")
                     for lam in f.needs:
                         print(f"    needs {ast.unparse(lam.body)}")
             for module in spec.modules.values():
                 for h in module.handlers.values():
-                    print(f"{h.id}: {h.text}\n    handler {h.node.name}({', '.join(h.params)})")
+                    print(f"{h.id}: {h.text}\n    handler {h.node.name}({', '.join(h.params)})"
+                          + (f"; secret: {', '.join(sorted(h.secrets))}" if h.secrets else ""))
                 for fn in module.functions.values():
                     for r in fn.requirements:
                         print(f"{r.id}: {r.text}\n    {ast.unparse(r.property.body)}")
                     for c in fn.cases:
                         print(f"    example: {fn.name}({', '.join(map(repr, c.args))}) = {c.result!r}")
+                    if fn.secrets:
+                        print(f"    secret: {', '.join(sorted(fn.secrets))}; the result reveals {fn.reveals or 'nothing about it'}")
+                    for lam in fn.costs:
+                        print(f"    work at most {ast.unparse(lam.body)}")
                     if fn.open_result:
                         print(f"    {fn.name}: more than one result is accepted: {fn.open_result}")
             print("SPECIFICATION HAS GAPS" if spec.problems else f"SPECIFICATION OK  sha256:{spec.sha256}")

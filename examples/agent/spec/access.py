@@ -19,7 +19,7 @@ def grant(role: u8, requested: u8, confirmed: bool) -> u8: ...
 
 @requirement("TAG-1", "Accept a message tag only if all 64 bits match.",
              lambda result, expected, given: result == (expected == given))
-@secret("expected")
+@secret("expected", reveals="whether the tag that was given is right")
 @case(7, 7, result=True)
 @case(7, 5, result=False)
 def tag_matches(expected: u64, given: u64) -> bool: ...

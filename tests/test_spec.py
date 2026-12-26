@@ -125,11 +125,11 @@ def test_no_mutant_of_the_code_survives_the_specification():
     ("also defined", '"TAG-1"', '"ACCESS-1"'),
     ("must be capitals", '"TAG-1"', '"tag 1"'),
     ("non-empty string", '"Accept a message tag only if all 64 bits match."', '""'),
-    ("unknown parameter", '@secret("expected")', '@secret("password")'),
+    ("unknown parameter", '@secret("expected", reveals="whether the tag that was given is right")', '@secret("password")'),
     ("body", "given: u64) -> bool: ...", "given: u64) -> bool:\n    return True"),
     ("does not belong", "ADMIN = 0b1000_0000", "import os\nADMIN = 0b1000_0000"),
-    ("use requirement", '@secret("expected")', "@ensures(lambda result: result)"),
-    ("has no requirement", '@secret("expected")', "def f(x: u8) -> u8: ...\n\n\n@secret(\"expected\")"),
+    ("use requirement", '@secret("expected", reveals="whether the tag that was given is right")', "@ensures(lambda result: result)"),
+    ("has no requirement", '@secret("expected", reveals="whether the tag that was given is right")', "def f(x: u8) -> u8: ...\n\n\n@secret(\"expected\")"),
 ])
 def test_gaps_in_the_specification_fail(gate, text, before, after):
     assert before in SPEC

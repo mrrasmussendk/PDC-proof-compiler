@@ -6,6 +6,7 @@ from .runtime import (
     approved,
     case,
     comes_from,
+    cost,
     decreases,
     ensures,
     handler,
@@ -29,7 +30,7 @@ from .runtime import (
 __version__ = "0.1.0"
 
 __all__ = [
-    "ContractError", "case", "decreases", "ensures", "invariant", "requires", "verify",
+    "ContractError", "case", "cost", "decreases", "ensures", "invariant", "requires", "verify",
     "open_result", "requirement", "secret",
     "Fixed", "approved", "comes_from", "handler", "needs",
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",

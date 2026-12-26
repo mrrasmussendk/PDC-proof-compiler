@@ -119,6 +119,28 @@ def ambiguity(module: Module, fn: Function, timeout_ms: int, proof: Report | Non
     return f"for {p.inputs(model)} the contract allows both {first} and {second}"
 
 
+def dependence(module: Module, fn: Function, timeout_ms: int) -> tuple[bool | None, str]:
+    """Can the result differ when only the secrets differ? None when the solver cannot tell."""
+    p = Prover(module, fn, timeout_ms)
+    st = State({}, [])
+    one = {k: p.fresh(st, k, t) for k, t in fn.params.items()}
+    two = {k: p.fresh(st, k, fn.params[k]) if k in fn.secrets else v for k, v in one.items()}
+    results = []
+    for inputs in (one, two):
+        for lam in fn.requires:
+            st.facts.append(p.contract(st, lam, inputs, assume=True))
+        results.append(p.fresh(st, "result", fn.returns))
+        for lam in fn.ensures:
+            st.facts.append(p.contract(st, lam, {**inputs, "result": results[-1]}, assume=True))
+    p.entry = {**one, **{f"other {k}": two[k] for k in fn.params if k in fn.secrets}}
+    solver = p.solver(st.facts, z3.Not(p.equal(*results)))
+    answer = solver.check()
+    if answer != z3.sat:
+        return False if answer == z3.unsat else None, ""
+    model = p.small_example(solver)
+    return True, f"for {p.inputs(model)} the results are {p.show(model, results[0])} and {p.show(model, results[1])}"
+
+
 def difference(before: Prover, after: Prover) -> str | None:
     """Compare every pair of paths of two loop-free, call-free versions.
 

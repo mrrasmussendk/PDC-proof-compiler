@@ -357,6 +357,8 @@ def requirements(result: Result) -> dict[str, dict[str, object]]:
         "proof": f"{PROOFS}/{rel}/{fn.name}.smt2",
         "result": "left open: " + fn.open_result if fn.open_result else "exactly one result per input",
         "secrets": sorted(fn.secrets),
+        "reveals": fn.reveals,
+        "cost": [ast.unparse(x.body) for x in fn.costs],
     } for rel, module in (result.spec.modules if result.spec else {}).items()
         for fn in module.functions.values() for r in fn.requirements}
 
@@ -384,7 +386,7 @@ def manifest(result: Result, root: Path, strict: bool, cross_check: bool = False
         "requirements": requirements(result),
         "interfaces": {rel: {name: f.text for name, f in i.functions.items()}
                        for i in (result.spec.interfaces.values() if result.spec else ()) for rel in [i.rel]},
-        "handlers": {f"{rel}:{name}": {"id": h.id, "text": h.text, "effects": [asdict(e) for e in h.effects]}
+        "handlers": {f"{rel}:{name}": {"id": h.id, "text": h.text, "secrets": h.secrets, "effects": [asdict(e) for e in h.effects]}
                      for rel, found in result.handlers.items() for name, h in found.items()},
         "tests": {f"{rel}:{u.name}": {
             "required": len(u.tests), "unneeded": len(u.unneeded), "bugs_caught": u.caught,

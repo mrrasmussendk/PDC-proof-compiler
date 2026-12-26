@@ -25,6 +25,7 @@ _BINOPS: dict[type, Callable[[IntV, IntV], IntV]] = {
     ast.BitOr: V.bit_or, ast.BitXor: V.bit_xor, ast.LShift: V.shift_left,
     ast.RShift: V.shift_right, ast.FloorDiv: V.floor_div, ast.Mod: V.modulo,
 }
+COST = "$cost"  # in State.env: the work done so far, when the function has a @cost
 _COMPARE = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "==", ast.NotEq: "!="}
 
 
@@ -116,6 +117,8 @@ class Prover:
         self.in_contract = 0
         self.line = fn.node.lineno
         self.names = names or Names()
+        self.guarding = False  # evaluating a requires, of a function with a @cost
+        self.loop_depth = 0
 
     # -- obligations ---------------------------------------------------------
 
@@ -287,15 +290,110 @@ class Prover:
         n = len(st.facts)
         st.facts.append(guard)
         marks = {k: x for k, x in st.env.items() if k[0] == "#"}
+        spent = st.env.get(COST)
         v = evaluate()
         for k, x in marks.items():
             if st.env[k] is not x:
                 st.env[k] = z3.If(guard, st.env[k], x)
+        if spent is not None and st.env[COST] is not spent:
+            st.env[COST] = V.ite(guard, st.env[COST], spent)
         learned = st.facts[n + 1:]
         del st.facts[n:]
         if learned:
             st.facts.append(z3.Implies(guard, z3.And(*learned)))
         return v
+
+    # -- work ----------------------------------------------------------------
+
+    def spend(self, st: State, amount: IntV) -> None:
+        if self.guarding:
+            raise Unsupported(None, "with a @cost, requires cannot copy, compare or go through buffers: checking it is work too")
+        if COST in st.env and not self.in_contract:
+            st.env[COST] = V.add(st.env[COST], amount)
+
+    def limit(self, st: State, lam: ast.Lambda, env: dict[str, Value], assume: bool = False) -> IntV:
+        """The value of a @cost."""
+        saved, st.env = st.env, {p.arg: env[p.arg] for p in lam.args.args}
+        self.assuming += assume
+        self.in_contract += 1
+        try:
+            return self.int_(st, lam.body)
+        finally:
+            self.assuming -= assume
+            self.in_contract -= 1
+            st.env = saved
+
+    def measure(self, st: State, e: ast.expr) -> IntV:
+        """Contracts are erased, so what they compute costs nothing."""
+        spent = st.env.get(COST)
+        value = self.int_(st, e)
+        if spent is not None:
+            st.env[COST] = spent
+        return value
+
+    def spend_call(self, st: State, callee: Function, args: dict[str, Value]) -> None:
+        if COST not in st.env:
+            return
+        if callee.costs:
+            limits = [self.limit(st, lam, args, assume=True) for lam in callee.costs]
+            least = limits[0]
+            for x in limits[1:]:
+                least = V.ite(V.compare("<", x, least), x, least)
+            self.spend(st, V.add(least, V.const(1)))
+        elif (fixed := self.fixed_work(callee, {})) is not None:
+            self.spend(st, V.const(fixed))
+        else:
+            raise Unsupported(None, f"{callee.name}() loops or handles buffers, so it needs a @cost of its own")
+
+    def fixed_work(self, fn: Function, known: dict[str, int | None]) -> int | None:
+        """The most that a call can cost when nothing in it loops or handles buffers: one per call."""
+        if fn.name in known:
+            return known[fn.name]
+        known[fn.name] = None  # recursion is refused elsewhere
+        total = 1
+        if "bytes" in (*fn.params.values(), fn.returns):
+            return None
+        for n in (x for part in (*fn.node.body, *fn.requires) for x in ast.walk(part)):
+            if isinstance(n, (ast.For, ast.While, ast.Slice, ast.GeneratorExp)):
+                return None
+            if isinstance(n, ast.Constant) and isinstance(n.value, bytes) or isinstance(n, ast.Name) and (
+                    n.id in BUFFERS or isinstance(self.module.constants.get(n.id), bytes)):
+                return None
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and (callee := self.module.functions.get(n.func.id)):
+                inner = self.fixed_work(callee, known)
+                if inner is None:
+                    return None
+                total += inner
+        known[fn.name] = total
+        return total
+
+    def costly_round(self, st: State, s: ast.While | ast.For, run: Callable[[State], State | None]) -> tuple[IntV, Any]:
+        """The most that one completed round costs, and what is known when any round completes.
+
+        Some round costs the most. It is an ordinary round, so all that is proved about every round
+        holds for it. It gets variables of its own, because it need not be the round of interest.
+        """
+        saved, self.returns = self.returns, []
+        self.assuming += 1  # the same obligations are proved in the ordinary pass over this loop
+        n = len(st.facts)
+        self.loop_depth += 1
+        try:
+            if self.loop_depth > 6:  # each level is followed twice
+                raise Unsupported(None, "loops nested more than 6 deep are too much to follow with a @cost")
+            end = run(State({**st.env, COST: V.const(1)}, list(st.facts), st.abstracted))
+        finally:
+            self.assuming -= 1
+            self.loop_depth -= 1
+            self.returns = saved
+        if end is None:
+            return V.const(0), z3.BoolVal(False)
+        return end.env[COST], z3.And(z3.BoolVal(True), *end.facts[n:])
+
+    def spend_rounds(self, st: State, rounds: IntV, each: tuple[IntV, Any]) -> None:
+        """Requires rounds >= 0 and at least the number of rounds that were completed."""
+        most, known = each
+        self.spend(st, V.mul(rounds, most))
+        st.facts.append(z3.Implies(V.compare(">", rounds, V.const(0)), known))
 
     def mark(self, st: State, node: ast.AST, ways: dict[str, Any]) -> None:
         """When exploring, remember what a condition or loop did. required.py names the nodes."""
@@ -412,7 +510,9 @@ class Prover:
                 # Python would quietly return fewer bytes, or count from the end.
                 self.prove(st, z3.And(V.compare("<=", V.const(0), start), V.compare("<=", start, stop),
                                       V.compare("<=", stop, buf.length)), "bounds", "slice may go outside the buffer")
-                return buf.slice(V.narrow(start, 0, V.MAX_LEN), V.narrow(stop, 0, V.MAX_LEN))
+                part = buf.slice(V.narrow(start, 0, V.MAX_LEN), V.narrow(stop, 0, V.MAX_LEN))
+                self.spend(st, part.length)
+                return part
             case ast.Subscript(value=source, slice=index) if not isinstance(index, ast.Slice):
                 buf = self.buffer(st, source)
                 return buf.read(self.index(st, buf, index, "read"))
@@ -435,6 +535,7 @@ class Prover:
         self.use("QF_ABV")
         self.prove(st, V.in_range(size, 0, MAX_ALLOCATION), "allocation",
                    f"buffer size may be negative or above {MAX_ALLOCATION} bytes")
+        self.spend(st, V.narrow(size, 0, MAX_ALLOCATION))
         return V.zeros(V.narrow(size, 0, MAX_ALLOCATION), mutable)
 
     def for_all(self, st: State, e: ast.expr) -> Any:
@@ -449,6 +550,7 @@ class Prover:
             case _:
                 raise Unsupported(e, "all needs the form all(condition for i in range(...))")
         start, stop = bounds if len(bounds) == 2 else (V.const(0), bounds[0])
+        self.spend(st, V.const(0))
         self.prove(st, V.compare("<=", V.const(0), start), "bounds", "range in all(...) may start below 0")
         index, inside = self.any_index(start, stop)
         saved, n = st.env, len(st.facts)
@@ -500,6 +602,8 @@ class Prover:
                     self.mark(st, e, {way: V.compare("==", a, V.add(b, V.const(d)))
                                       for way, d in (("below", -1), ("equal", 0), ("above", 1))})
             elif symbol in ("==", "!=") and (kind(a) == kind(b) or {kind(a), kind(b)} <= BUFFERS):
+                if isinstance(a, BytesV):
+                    self.spend(st, a.length)
                 same = self.equal(a, b)
                 parts.append(same if symbol == "==" else z3.Not(same))
             else:
@@ -521,6 +625,7 @@ class Prover:
         if name in BUFFERS and len(e.args) == 1 and not e.keywords:
             source = self.eval(st, e.args[0])
             if isinstance(source, BytesV):
+                self.spend(st, source.length)
                 return replace(source, mutable=name == "bytearray")
             if isinstance(source, IntV):
                 return self.allocate(st, source, name == "bytearray")
@@ -563,6 +668,7 @@ class Prover:
             if not self.explore:
                 raise Unsupported(e, "too many calls to walk through")
             return self.enter(st, callee, args_env)
+        self.spend_call(st, callee, args_env)
         result = self.fresh(st, name, callee.returns)
         st.abstracted = True
         for lam in callee.ensures:
@@ -671,6 +777,9 @@ class Prover:
                     goal = self.contract(st, lam, {**self.entry, "result": result})
                     self.prove(st, goal, "postcondition",
                                getattr(lam, "pdc_label", f"postcondition on line {lam.lineno}") + " may not hold")
+                for lam in self.fn.costs if COST in st.env else ():
+                    self.prove(st, V.compare("<=", st.env[COST], self.limit(st, lam, self.entry, assume=True)), "cost",
+                               f"may do more work than {ast.unparse(lam.body)}")
                 return None
             case ast.If():
                 return self.if_(st, s)
@@ -736,7 +845,14 @@ class Prover:
         if len(measures) != 1:
             raise Unsupported(s, "while needs one decreases(...) to prove that it terminates")
         self.invariants(st, invariants, "on entry")
+
+        def one_round(start: State) -> State | None:
+            top = self.havoc(start, body)
+            self.invariants(top, invariants, "")
+            return self.block(top.fork(self.truth(top, s.test)), body)
+
         head = self.havoc(st, body)
+        known = len(st.facts)
         entered = z3.BoolVal(True)
         if self.explore is not None:
             entered = self.truth(st.fork(entered), s.test)
@@ -745,14 +861,23 @@ class Prover:
         self.invariants(head, invariants, "")
         self.assuming -= 1
         self.line = s.lineno
+        if COST in st.env:
+            # Every round lowers the measure, which is not negative when a round starts.
+            first, now = self.measure(st, measures[0]), self.measure(head, measures[0])
+            head.facts += [*st.facts[known:], V.compare("<=", now, first)]
+            done, most = V.sub(first, now), V.add(first, V.const(1))
+            rounds = V.ite(V.compare("<", most, done), most, done)
+            rounds = V.ite(V.compare("<", rounds, V.const(0)), V.const(0), rounds)
+            self.spend_rounds(head, V.narrow(rounds, 0, max(rounds.hi, 0)), self.costly_round(st, s, one_round))
         c = self.truth(head, s.test)
         inner = head.fork(z3.And(c, entered))
-        before = self.int_(inner, measures[0])
+        self.spend(inner, V.const(1))
+        before = self.measure(inner, measures[0])
         self.prove(inner, V.compare(">=", before, V.const(0)), "termination", "loop measure may be negative")
         end = self.block(inner, body)
         if end is not None:
             self.invariants(end, invariants, "after an iteration")
-            after = self.int_(end, measures[0])
+            after = self.measure(end, measures[0])
             self.prove(end, V.compare("<", after, before), "termination", "loop measure may not decrease")
         head.facts.append(z3.Not(c))
         return head
@@ -775,24 +900,48 @@ class Prover:
         entry = State({**st.env, i: start}, list(st.facts), st.abstracted)
         self.invariants(entry, invariants, "on entry")
         st = State(st.env, entry.facts, entry.abstracted)
-        head = self.havoc(st, body)
-        self.loop_marks(st, head, s, V.compare("<", start, stop),
-                        V.compare("==", stop, V.add(start, V.const(1))))
-        index, in_bounds = V.fresh(self.unused(i), start.lo, max(start.hi, stop.hi))
-        head.facts += [in_bounds, V.compare(">=", index, start),
-                       z3.Or(V.compare("<=", index, stop), V.compare("==", index, start))]
-        head.env[i] = index
-        self.assuming += 1
-        self.invariants(head, invariants, "")
-        self.assuming -= 1
+
+        def at_any_round(before: State) -> tuple[State, IntV]:
+            head = self.havoc(before, body)
+            self.loop_marks(before, head, s, V.compare("<", start, stop),
+                            V.compare("==", stop, V.add(start, V.const(1))))
+            index, in_bounds = V.fresh(self.unused(i), start.lo, max(start.hi, stop.hi))
+            head.facts += [in_bounds, V.compare(">=", index, start),
+                           z3.Or(V.compare("<=", index, stop), V.compare("==", index, start))]
+            head.env[i] = index
+            self.assuming += 1
+            self.invariants(head, invariants, "")
+            self.assuming -= 1
+            return head, index
+
+        def one_round(before: State) -> State | None:
+            top, index = at_any_round(before)
+            inner = top.fork(V.compare("<", index, stop))
+            inner.env[i] = V.narrow(index, start.lo, stop.hi - 1)
+            return self.block(inner, body)
+
+        head, index = at_any_round(st)
+        finished = None
+        if COST in st.env:
+            each = self.costly_round(st, s, one_round)
+            done, planned = V.sub(index, start), V.sub(stop, start)
+            if planned.lo < 0:
+                planned = V.ite(V.compare("<", planned, V.const(0)), V.const(0), planned)
+            finished = head.fork(z3.BoolVal(True))
+            self.spend_rounds(finished, V.narrow(planned, 0, max(planned.hi, 0)), each)
+            self.spend_rounds(head, V.narrow(done, 0, max(done.hi, 0)), each)
         more = V.compare("<", index, stop)
         inner = head.fork(more)
+        self.spend(inner, V.const(1))
         # Tighten the interval so that uses of i in the body keep small widths.
         inner.env[i] = V.narrow(index, start.lo, stop.hi - 1)
         end = self.block(inner, body)
         if end is not None:
-            end.env[i] = V.add(index, V.const(1))
+            # index < stop here. Without the extra bit, solvers match reads of data[i] in quantifiers.
+            end.env[i] = V.narrow(V.add(index, V.const(1)), start.lo, stop.hi)
             self.invariants(end, invariants, "after an iteration")
+        if finished:
+            head = finished  # says exactly how many rounds there were
         head.facts.append(z3.Not(more))
         del head.env[i]  # Python leaves it unbound after an empty range
         return head
@@ -820,15 +969,22 @@ class Prover:
             st = State({}, [])
             self.entry = {p: self.fresh(st, p, t) for p, t in fn.params.items()}
             st.env = dict(self.entry)
+            self.guarding = bool(fn.costs) and self.explore is None
             for lam in fn.requires:
                 self.line = lam.lineno
                 st.facts.append(self.contract(st, lam, self.entry))
+            self.guarding = False
             solver = self.solver(st.facts)
             if solver.check() != z3.sat:
                 self.line = fn.node.lineno
                 self.fail("vacuous", "no input was found that satisfies the preconditions, "
                                      "so a proof would be meaningless")
                 return self.report
+            if fn.costs and self.explore is None:
+                for lam in fn.costs:
+                    self.line = lam.lineno
+                    self.limit(st, lam, self.entry)  # it must have a value for every input
+                st.env[COST] = V.const(0)
             end = self.block(st, fn.node.body)
             if end is not None:
                 self.line = fn.node.body[-1].lineno

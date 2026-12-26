@@ -16,6 +16,7 @@ from pathlib import Path
 
 import z3
 
+from . import values as V
 from .diagnostics import Diagnostic, Unsupported
 from .module import Function, Module, parse
 from .prover import Names, Prover, Report, State
@@ -69,10 +70,11 @@ def read_base(root: Path, files: list[str] | None, ref: str) -> Base:
 
 def _promise(module: Module, fn: Function) -> str:
     """Everything a caller can rely on, as text."""
-    constants = {n.id: module.constants[n.id] for lam in (*fn.requires, *fn.ensures) for n in ast.walk(lam.body)
+    constants = {n.id: module.constants[n.id] for lam in (*fn.requires, *fn.ensures, *fn.costs) for n in ast.walk(lam.body)
                  if isinstance(n, ast.Name) and n.id in module.constants}
     return repr((list(fn.params.items()), fn.returns, sorted(constants.items()),
                  [ast.unparse(x) for x in fn.requires], [ast.unparse(x) for x in fn.ensures],
+                 *([[ast.unparse(x) for x in fn.costs]] if fn.costs else []),
                  [(c.args, c.result) for c in fn.cases]))
 
 
@@ -104,6 +106,15 @@ def weaknesses(old_module: Module, old: Function, new_module: Module, new: Funct
         result = before.fresh(st, "result", new.returns)
         for lam in new.ensures:
             st.facts.append(after.contract(st, lam, {**inputs, "result": result}, assume=True))
+        if old.costs:
+            work, possible = V.fresh(before.unused("work"), 0, 1 << 256)
+            st.facts.append(possible)
+            for lam in new.costs:
+                st.facts.append(V.compare("<=", work, after.limit(st, lam, inputs, assume=True)))
+            before.entry = {**shared, "work": work}
+            for lam in old.costs:
+                before.prove(st, V.compare("<=", work, before.limit(st, lam, shared)), "contract",
+                             f"the earlier limit cost {ast.unparse(lam.body)} no longer follows from the contract")
         before.entry = {**shared, "result": result}
         returned = before.coerce(st, result, old.returns, "a result allowed now")
         for lam in old.ensures:

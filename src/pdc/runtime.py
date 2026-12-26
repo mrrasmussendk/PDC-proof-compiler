@@ -77,8 +77,19 @@ def requirement(id: str, text: str, property: Callable[..., bool]) -> Callable[[
     return lambda fn: fn
 
 
-def secret(*parameters: str) -> Callable[[F], F]:
-    """Specification files only: these parameters may not influence which operations run."""
+def cost(limit: Callable[..., int]) -> Callable[[F], F]:
+    """The most work the function may do: loop rounds, calls, and bytes copied, reserved
+    or compared. Proved, not counted."""
+    return lambda fn: fn
+
+
+def secret(*names: str, reveals: str | None = None) -> Callable[[F], F]:
+    """Specification and interface files only: these parameters, or "result", must not leak.
+
+    In a proved function they may not decide which operations run, nor change the result unless
+    reveals says what the result tells about them. An approved function may be given secrets
+    only in the parameters named here.
+    """
     return lambda fn: fn
 
 

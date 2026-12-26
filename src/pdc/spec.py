@@ -18,9 +18,10 @@ from typing import Iterable
 
 import z3
 
+from . import values as V
 from .diagnostics import Diagnostic, Unsupported
 from .module import BUFFERS, Function, Module, parse
-from .mutation import ambiguity, code_nodes
+from .mutation import ambiguity, code_nodes, dependence
 from .protection import weaknesses
 from .effects import Interface, check_needs, is_interface, parse_interface
 from .prover import Prover, Report, State, is_docstring
@@ -82,6 +83,20 @@ def _check_function(module: Module, fn: Function, timeout_ms: int) -> list[tuple
         if fn.open_result is None and (example := ambiguity(module, fn, timeout_ms)):
             problems.append((line, f"does not fix the result: {example}. An implementer could choose; add a "
                                    "requirement, or accept it with @open_result(\"reason\")"))
+        for lam in fn.costs:
+            p.line = lam.lineno
+            limit = p.limit(st, lam, p.entry)
+            p.prove(st, V.compare(">=", limit, V.const(0)), "spec", "cost may be negative")
+        problems += [(f.line, f.message) for f in p.report.failures]
+        if fn.secrets:
+            tells, example = dependence(module, fn, timeout_ms)
+            if tells is not False and not fn.reveals:
+                problems.append((line, "the result may tell something about the secret: " + (example or "the solver could not "
+                                       "tell") + ". Accept it with @secret(..., reveals=\"what it tells\")"))
+            elif tells is False and fn.reveals:
+                problems.append((line, "the result tells nothing about the secrets; remove reveals"))
+        elif fn.reveals:
+            problems.append((line, "reveals without a secret"))
         return problems
     except Unsupported as e:
         return [(e.line or line, e.message)]
@@ -235,6 +250,7 @@ def attach(spec: Spec, rel: str, module: Module, shown: str) -> list[Diagnostic]
             lam = _Inline(spec.modules[rel], r.property).visit(copy.deepcopy(r.property))
             lam.pdc_label = f"requirement {r.id} ({r.text})"
             fn.ensures.append(lam)
+        fn.costs += [_Inline(spec.modules[rel], lam).visit(copy.deepcopy(lam)) for lam in required.costs]
         fn.cases = [*required.cases, *fn.cases]  # first, so that a repeat counts against the code
 
     calls = {name: {n.func.id for n in ast.walk(fn.node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}

@@ -13,7 +13,7 @@ from .diagnostics import Unsupported
 from .values import INT_TYPES
 
 SPEC_ONLY = {"requirement", "secret", "open_result", "handler", "approved", "needs", "comes_from"}
-CONTRACTS = {"requires", "ensures", "case", "verify"} | SPEC_ONLY
+CONTRACTS = {"requires", "ensures", "cost", "case", "verify"} | SPEC_ONLY
 LOOP_MARKERS = {"invariant", "decreases"}
 # Builtins the prover interprets or the emitted guards rely on.
 TRUSTED_BUILTINS = {"abs", "min", "max", "int", "bool", "range", "type", "ValueError",
@@ -44,11 +44,13 @@ class Function:
     returns: str
     requires: list[ast.Lambda] = field(default_factory=list)
     ensures: list[ast.Lambda] = field(default_factory=list)
+    costs: list[ast.Lambda] = field(default_factory=list)
     cases: list[Case] = field(default_factory=list)
     locals: set[str] = field(default_factory=set)
     # Specification files only:
     requirements: list[Requirement] = field(default_factory=list)
     secrets: set[str] = field(default_factory=set)
+    reveals: str | None = None  # what the result may tell about the secrets
     open_result: str | None = None
 
     @property
@@ -64,6 +66,7 @@ class Handler:
     id: str = ""
     text: str = ""
     returns: list[str] = field(default_factory=list)
+    secrets: set[str] = field(default_factory=set)  # parameters, or "result"
 
     @property
     def name(self) -> str:
@@ -145,7 +148,7 @@ def _contract_lambda(lam: ast.expr, name: str, fn: Function) -> ast.Lambda:
     if la.vararg or la.kwarg or la.kwonlyargs or la.posonlyargs or la.defaults:
         raise Unsupported(lam, "contract lambdas take plain parameters only")
     bound = {p.arg for p in la.args}
-    unknown = bound - set(fn.params) - (set() if name == "requires" else {"result"})
+    unknown = bound - set(fn.params) - (set() if name in ("requires", "cost") else {"result"})
     if unknown:
         raise Unsupported(lam, f"{name}: unknown parameter(s) {', '.join(sorted(unknown))}")
     bound |= {n.id for n in ast.walk(lam.body) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
@@ -162,6 +165,15 @@ def _texts(d: ast.Call, args: list[ast.expr]) -> list[str]:
     return found
 
 
+def secret_names(d: ast.Call) -> tuple[set[str], str | None]:
+    """The arguments of @secret("name", ..., reveals="what")."""
+    if any(k.arg != "reveals" for k in d.keywords) or len(d.keywords) > 1:
+        raise Unsupported(d, "secret takes names, and optionally reveals=\"what the result tells about them\"")
+    texts = _texts(ast.copy_location(ast.Call(d.func, [k.value for k in d.keywords], []), d), [k.value for k in d.keywords]) \
+        if d.keywords else []
+    return set(_texts(ast.copy_location(ast.Call(d.func, d.args, []), d), d.args)), " ".join(texts) or None
+
+
 def _parse_spec_decorator(fn: Function, d: ast.Call, name: str) -> None:
     if name == "requirement":
         if len(d.args) != 3:
@@ -173,7 +185,9 @@ def _parse_spec_decorator(fn: Function, d: ast.Call, name: str) -> None:
         fn.requirements.append(Requirement(id_, " ".join(text.split()), lam, d.lineno))
         fn.ensures.append(lam)
     elif name == "secret":
-        given = set(_texts(d, d.args))
+        given, reveals = secret_names(d)
+        if reveals:
+            fn.reveals = reveals
         if given - set(fn.params):
             raise Unsupported(d, f"secret: unknown parameter(s) {', '.join(sorted(given - set(fn.params)))}")
         fn.secrets |= given
@@ -213,7 +227,7 @@ def _parse_function(node: ast.FunctionDef, spec: bool = False) -> Function:
             raise Unsupported(d, f"{name} belongs in the specification, not in the code")
         if spec and name == "ensures":
             raise Unsupported(d, "use requirement(ID, text, lambda) in a specification")
-        if not isinstance(d, ast.Call) or name not in {"requires", "ensures", "case"}:
+        if not isinstance(d, ast.Call) or name not in {"requires", "ensures", "cost", "case"}:
             raise Unsupported(d, "verified functions cannot have other decorators: "
                                  "they could change what the function does")
         if name == "case":
@@ -225,12 +239,16 @@ def _parse_function(node: ast.FunctionDef, spec: bool = False) -> Function:
         if len(d.args) != 1 or d.keywords:
             raise Unsupported(d, f"{name} takes exactly one lambda")
         lam = _contract_lambda(d.args[0], name, fn)
-        (fn.requires if name == "requires" else fn.ensures).append(lam)
+        {"requires": fn.requires, "ensures": fn.ensures, "cost": fn.costs}[name].append(lam)
     if spec:
         body = node.body[1:] if isinstance(node.body[0], ast.Expr) and ast.get_docstring(node) else node.body
         if [ast.unparse(x) for x in body] != ["..."]:
             raise Unsupported(node, "the body of a function in a specification is just '...'")
     return fn
+
+
+def _is_secret(d: ast.expr) -> bool:
+    return isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "secret"
 
 
 def _is_handler(f: ast.AST) -> bool:
@@ -257,9 +275,16 @@ def _parse_handler(f: ast.FunctionDef, spec: bool) -> Handler:
         if f.decorator_list:
             raise Unsupported(f, f"{f.name}: a handler cannot have decorators")
         return out
-    d = f.decorator_list[0]
-    if len(f.decorator_list) > 1 or not isinstance(d, ast.Call) or len(d.args) != 2 or any(k.arg != "returns" for k in d.keywords):
-        raise Unsupported(f, "expected only @handler(ID, text) or @handler(ID, text, returns=\"function\")")
+    marks = [d for d in f.decorator_list if _is_secret(d)]
+    for mark in marks:
+        names, reveals = secret_names(mark)  # type: ignore[arg-type]
+        if reveals or names - params.keys() - {"result"}:
+            raise Unsupported(mark, "secret in a handler names its parameters, or \"result\"; no reveals here")
+        out.secrets |= names
+    rest = [d for d in f.decorator_list if d not in marks]
+    d = rest[0]
+    if len(rest) > 1 or not isinstance(d, ast.Call) or len(d.args) != 2 or any(k.arg != "returns" for k in d.keywords):
+        raise Unsupported(f, "expected only @secret(names) and @handler(ID, text) or @handler(ID, text, returns=\"function\")")
     out.id, out.text = _texts(ast.Call(d.func, d.args, []), d.args)
     if not re.fullmatch(r"[A-Z][A-Z0-9-]*", out.id):
         raise Unsupported(d, f"handler ID '{out.id}' must be capitals, digits and hyphens")

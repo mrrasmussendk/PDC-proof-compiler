@@ -177,7 +177,7 @@ def test_secret_buffers(tmp_path, body, text):
     (tmp_path / "spec").mkdir()
     (tmp_path / "spec/m.py").write_text(
         "from pdc import case, open_result, requirement, secret\n"
-        "@requirement('R-1', 'x', lambda result: result or not result)\n@open_result('test')\n@secret('a')\n"
+        "@requirement('R-1', 'x', lambda result: result or not result)\n@open_result('test')\n@secret('a', reveals='test')\n"
         "@case(b'', b'', result=False)\ndef same(a: bytes, b: bytes) -> bool: ...\n")
     body = body.replace("d == 0", "len(a) > 0 and d == 0")
     (tmp_path / "src/m.py").write_text(f"from pdc import u8\ndef same(a: bytes, b: bytes) -> bool:\n{body}")

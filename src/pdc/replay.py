@@ -37,6 +37,7 @@ def proof_file(path: str, fn: Function, report: Report) -> bytes:
     lines += [f";   where {ast.unparse(x.body)}" for x in fn.requires]
     lines += [f"; {fn.name} terminates, raises no exception, and returns a {fn.returns}"]
     lines += [f";   where {ast.unparse(x.body)}" for x in fn.ensures]
+    lines += [f"; and does at most {ast.unparse(x.body)} loop rounds, calls, and copied, reserved or compared bytes" for x in fn.costs]
     lines += ["; Every query below must answer unsat.", ""]
     return _file(lines, report)
 

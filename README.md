@@ -52,6 +52,8 @@ pdc check src --spec spec --base origin/main       # 2. does the agent's code do
 | The code rejects an input the spec allows | Requirements cannot be dodged with an exception |
 | There is code that no requirement needs, or that cannot be proved | Extra behaviour is unreviewed behaviour |
 | A read, write or slice can leave its buffer | That is Heartbleed; see `examples/agent/spec/heartbeat.py` |
+| The result tells more about a `@secret` than the spec says it `reveals` | See below |
+| A function does more work than its `@cost` | See below |
 | A `@secret` decides a branch, loop, buffer index, shift amount or division | Which operations run would reveal it |
 | The change also edits the spec (with `--base`) | An implementer cannot move the goalposts |
 
@@ -104,6 +106,41 @@ The limits:
   return plain data and must not change their arguments. A fixed query can still be the wrong query.
 - A check can be out of date by the time of the call. If that matters, let the approved function do both in one transaction.
 - Handlers use a small part of Python: no `try`, `with`, `while`, classes or changes to objects. Put those in the interface.
+
+### Secrets and work limits
+
+Mark what is secret, in the spec and in the interface files:
+
+```python
+@secret("password")                 # a handler: this input may not leak
+@secret("result")                   # an approved function: what it returns is secret
+@secret("password", "result")       # an approved function: it may be given a secret here, and returns one
+@secret("expected", "given", reveals="whether the password was right")   # a proved function
+@secret("body", reveals="that it was sent")   # an approved function whose result is public
+```
+
+- **In a handler**, two runs that differ only in secrets must look the same from outside: the same result, the same error,
+  the same approved functions called with the same values. That rules out a password in a log line or an error message,
+  but also `if password == ...: log(...)`, and `int(password)`, whose error message would quote it.
+- **In a proved function**, the solver checks that the result does not depend on the secret. If it should, as in a password
+  check, the spec must say what it `reveals`. Handlers may use such a result freely: it is the only way out.
+
+```
+login.py:20: [secret-leak] login: 'line' of log() may not be secret, but tells something about 'password'
+login.py:22: [secret-leak] login: whether log() is called tells something about 'password'
+```
+
+`@cost` sets the most work that a proved function may do, for every input: loop rounds, calls of other proved
+functions, and bytes copied, reserved or compared. Input that makes a function run for hours no longer fits in the spec.
+
+```python
+@cost(lambda expected, given: len(given))
+@cost(lambda request: 3 * len(request))
+```
+
+It counts work, not seconds. A bound that multiplies two sizes of a buffer is often too hard for the solver, and then the
+gate fails. A helper that loops needs its own `@cost` in the code. Raising a limit counts as a weaker contract with `--base`.
+See `login` in `examples/handlers`.
 
 ### Only the tests the code needs
 
@@ -251,8 +288,10 @@ a change cannot approve itself, provided that people and not agents can push to 
 
 ## What a pass does not mean
 
-- Termination is proved, but not a time or total memory limit: a loop over a `u64` range ends, in theory. Copies and
-  slices are as large as their input allows.
+- Termination is proved, but not how much work it takes, unless there is a `@cost`. Handlers have no work limit.
+- `@secret` in handlers does not cover how long things take, running out of memory, or what approved functions log or put in their own errors.
+  Nor does it limit how often someone may try: a password check answers one question per call.
+- Data that nobody marked as secret is treated as public.
 - Without `--spec`, files that are not Python are copied unchecked, except for S108 and S110. The summary lists them. With `--spec`, any file the specification does not name fails.
 - Handlers are checked by following the code, not by the solver, so there is no SMT-LIB proof file for them.
 - Unverified functions are only pattern-scanned. The summary and manifest list them.
